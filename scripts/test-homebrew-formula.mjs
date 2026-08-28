@@ -38,6 +38,7 @@ const brewEnv = {
   HOMEBREW_NO_AUTO_UPDATE: '1',
   HOMEBREW_NO_ENV_HINTS: '1',
   HOMEBREW_NO_INSTALL_CLEANUP: '1',
+  XDG_CONFIG_HOME: resolve(testHome, '.config'),
 }
 
 function resolveNpmCommand() {
@@ -81,13 +82,21 @@ function readCommandOutput(command, args, options = {}) {
   return stdout
 }
 
-function isSeclyInstalled() {
-  const result = spawnSync('brew', ['list', '--formula', 'secly'], {
+function brewCommandSucceeds(args) {
+  const result = spawnSync('brew', args, {
     env: brewEnv,
     stdio: 'ignore',
   })
 
   return result.status === 0
+}
+
+function isSeclyInstalled() {
+  return brewCommandSucceeds(['list', '--formula', 'secly'])
+}
+
+function hasBrewCommand(command) {
+  return brewCommandSucceeds(['command', command])
 }
 
 function createTemporaryTap() {
@@ -145,6 +154,12 @@ const { tapFormulaPath, tapRoot } = createTemporaryTap()
 let shouldUninstall = false
 
 try {
+  if (hasBrewCommand('trust')) {
+    runCommand('brew', ['trust', '--tap', `${tapOwner}/${tapRepo}`], {
+      env: brewEnv,
+    })
+  }
+
   runCommand(
     'brew',
     ['install', '--formula', '--ignore-dependencies', tapFormulaPath],
