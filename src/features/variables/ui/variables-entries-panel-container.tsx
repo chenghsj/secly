@@ -23,7 +23,7 @@ export type VariablesEntriesPanelContainerProps = {
   entrySortDirection: VariablesEntrySortDirection
   entrySortField: VariablesEntrySortField
   environments: Array<{ name: string }>
-  environmentsRepository: string
+  hasLoadedEnvironments: boolean
   filteredEntries: SettingsEntry[]
   hasLoadedCurrentEntries: boolean
   hasPartiallySelectedEntries: boolean
@@ -55,7 +55,7 @@ export function VariablesEntriesPanelContainer({
   entrySortDirection,
   entrySortField,
   environments,
-  environmentsRepository,
+  hasLoadedEnvironments,
   filteredEntries,
   hasLoadedCurrentEntries,
   hasPartiallySelectedEntries,
@@ -113,7 +113,7 @@ export function VariablesEntriesPanelContainer({
       }}
       target={{
         environments,
-        environmentsRepository,
+        hasLoadedEnvironments,
         selectedEnvironment,
         selectedRepository,
       }}

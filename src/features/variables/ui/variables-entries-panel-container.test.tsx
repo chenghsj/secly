@@ -50,7 +50,7 @@ describe('VariablesEntriesPanelContainer', () => {
         entrySortDirection="asc"
         entrySortField="name"
         environments={[]}
-        environmentsRepository="acme/repo"
+        hasLoadedEnvironments
         filteredEntries={[
           {
             createdAt: '2026-04-19T00:00:00Z',

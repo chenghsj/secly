@@ -8,7 +8,7 @@ Secly's current foundation is `gh-first`: authentication is delegated to the loc
 
 Prerequisites:
 
-- macOS
+- Apple Silicon Mac (arm64). Intel Macs and Rosetta are not supported.
 - Node.js 20+
 - npm
 - GitHub CLI (`gh`)
@@ -40,6 +40,7 @@ secly/
 │   ├── cli/                 # CLI command surface
 │   ├── components/app/      # Product shell, theme, locale UI
 │   ├── components/ui/       # Shared UI components
+│   ├── features/variables/  # Variables read model, mutations, presenter, and UI
 │   ├── lib/                 # Product constants and shared helpers
 │   ├── messages/            # en / zh-CN / zh-TW dictionaries
 │   ├── routes/              # TanStack Start file routes
@@ -74,7 +75,24 @@ gh auth login --hostname github.com --web --git-protocol https --skip-ssh-key --
 3. The local server reuses the machine's `gh` session and GitHub API access instead of storing an app-managed OAuth token.
 4. Runtime state such as install metadata, cache, logs, and future database content stays local to the machine.
 
+The Variables screen keeps its orchestration split across three focused seams:
+
+- `read-model/` owns loading, caching, refresh, and stale-request protection.
+- `mutations/` owns variable, secret, environment, and lock commands plus their
+  resulting read-model updates.
+- `models/use-variables-page-presenter.tsx` adapts the read and mutation models
+  into props and actions for the route-level UI.
+
+`src/routes/variables.tsx` composes those seams. Keep new loading and mutation
+behavior behind their existing interfaces instead of rebuilding broad route
+orchestration there.
+
 ## Packaging And Release
+
+`scripts/release-contract.mjs` is the shared source of truth for the release
+version, tag, target architecture, Node.js major version, artifact names, and
+generated paths. Packaging scripts and the release workflow should consume
+that contract rather than duplicate release metadata.
 
 ### Standalone package
 
@@ -105,6 +123,12 @@ This writes assets under `dist/release/`, including:
 - `secly-<version>-standalone.sha256`
 
 ### Homebrew formula generation
+
+Secly's standalone package includes an arm64 native SQLite module. The
+generated formula therefore declares `depends_on arch: :arm64` so Intel Macs
+fail before installation instead of at runtime. The release workflow builds
+that module with Node.js 22, so the formula depends on `node@22` and launches
+Secly with that keg's absolute Node.js path to keep the native ABI aligned.
 
 Generate a formula file against a hosted artifact with:
 
@@ -156,10 +180,14 @@ That flow:
 - builds the standalone release tarball
 - generates `dist/release/homebrew/secly.rb` with a local `file://` tarball URL
 - copies that formula into a temporary local tap
-- runs `brew install --formula --ignore-dependencies`
+- installs the formula and its `node@22` dependency through Homebrew
+- runs the generated formula's `brew test`
 - runs the installed `secly paths` binary as a smoke test
+- launches the installed UI and verifies its health endpoint while a fake
+  `node` earlier on `PATH` confirms that the launcher uses Homebrew's `node@22`
 - uninstalls the temporary local formula again
-- removes the temporary tap files again
+- removes `node@22` only when the smoke test installed it
+- removes the temporary tap files and isolated test state again
 
 ### Automated release workflow
 
@@ -187,8 +215,13 @@ Optional workflow configuration:
 
 ### Homebrew and CI gotchas
 
-- The Homebrew smoke test uses `brew install --formula --ignore-dependencies`, so the formula launcher cannot assume a Homebrew-managed Node path exists on disk.
-- Keep the formula wrapper on `/usr/bin/env node` so both local installs and GitHub Actions resolve Node from `PATH`.
+- The standalone package contains a native SQLite module built with Node.js 22,
+  so the generated formula must keep its `node@22` dependency and launch with
+  that formula's absolute Node.js path. Resolving an arbitrary `node` from
+  `PATH` can produce a native ABI mismatch.
+- The smoke test installs real formula dependencies. It preserves an existing
+  `node@22` installation and sets `HOMEBREW_NO_AUTOREMOVE=1` so cleanup cannot
+  remove unrelated shared dependencies.
 - Treat local and CI Homebrew environments as different; keep the release workflow smoke test even if `npm run test:homebrew` passes locally.
 - If you rebuild the standalone tarball, regenerate the checksum and formula together so the release asset, SHA256, and tap stay aligned.
 

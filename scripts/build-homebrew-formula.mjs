@@ -1,26 +1,13 @@
 #!/usr/bin/env node
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
-import { basename, dirname, resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { loadReleaseContract } from './release-contract.mjs'
 
 const currentFile = fileURLToPath(import.meta.url)
 const scriptDir = dirname(currentFile)
 const repoRoot = resolve(scriptDir, '..')
-const releaseRoot = resolve(repoRoot, 'dist/release')
-const rootPackageJson = JSON.parse(
-  readFileSync(resolve(repoRoot, 'package.json'), 'utf8'),
-)
-
-const version = rootPackageJson.version ?? '0.0.0-dev'
-const artifactBaseName = `secly-${version}-standalone`
-const tarballFileName = `${artifactBaseName}.tar.gz`
-const checksumPath = resolve(releaseRoot, `${artifactBaseName}.sha256`)
-const formulaOutputPath = resolve(releaseRoot, 'homebrew/secly.rb')
-
-function buildGitHubReleaseUrl({ githubRepo, releaseTag }) {
-  return `https://github.com/${githubRepo}/releases/download/${releaseTag}/${tarballFileName}`
-}
 
 function parseArgs(argv) {
   const values = new Map()
@@ -46,7 +33,7 @@ function parseArgs(argv) {
   return values
 }
 
-function readSha256FromChecksumFile() {
+function readSha256FromChecksumFile(checksumPath) {
   const checksumLine = readFileSync(checksumPath, 'utf8').trim()
   const [sha256] = checksumLine.split(/\s+/)
 
@@ -59,10 +46,12 @@ function readSha256FromChecksumFile() {
 
 const args = parseArgs(process.argv.slice(2))
 const githubRepo = args.get('github-repo')
-const releaseTag = args.get('release-tag') ?? `v${version}`
-const url =
-  args.get('url') ??
-  (githubRepo ? buildGitHubReleaseUrl({ githubRepo, releaseTag }) : null)
+const releaseContract = loadReleaseContract({
+  githubRepository: githubRepo,
+  releaseTag: args.get('release-tag'),
+  repoRoot,
+})
+const url = args.get('url') ?? releaseContract.github.releaseUrl
 
 if (!url) {
   throw new Error(
@@ -73,10 +62,12 @@ if (!url) {
 const homepage =
   args.get('homepage') ??
   (githubRepo ? `https://github.com/${githubRepo}` : url)
-const sha256 = args.get('sha256') ?? readSha256FromChecksumFile()
+const sha256 =
+  args.get('sha256') ??
+  readSha256FromChecksumFile(releaseContract.paths.checksumPath)
 const outputPath = args.get('output')
   ? resolve(repoRoot, args.get('output'))
-  : formulaOutputPath
+  : releaseContract.paths.formulaPath
 
 const uninstallGuidance = [
   'Before removing the Homebrew formula, run:',
@@ -91,17 +82,19 @@ const formula = [
   '  desc "Standalone local UI for managing GitHub repository variables"',
   `  homepage "${homepage}"`,
   `  url "${url}"`,
-  `  version "${version}"`,
+  `  version "${releaseContract.version}"`,
   `  sha256 "${sha256}"`,
   '',
+  `  depends_on arch: :${releaseContract.targetArch}`,
   '  depends_on "gh"',
-  '  depends_on "node"',
+  `  depends_on "${releaseContract.nodeFormula}"`,
   '',
   '  def install',
-  '    libexec.install Dir["*"]',
+  `    libexec.install Dir["*"], "${releaseContract.artifact.standaloneMarkerRelativePath}"`,
+  `    node = formula_opt_bin("${releaseContract.nodeFormula}")/"node"`,
   '    (bin/"secly").write <<~EOS',
   '      #!/bin/bash',
-  '      exec /usr/bin/env node "#{libexec}/bin/secly.mjs" "$@"',
+  '      exec "#{node}" "#{libexec}/bin/secly.mjs" "$@"',
   '    EOS',
   '    chmod 0755, bin/"secly"',
   '  end',
@@ -115,6 +108,9 @@ const formula = [
   '  end',
   '',
   '  test do',
+  `    native_module = libexec/"${releaseContract.artifact.nativeModuleRelativePath}"`,
+  `    assert_path_exists libexec/"${releaseContract.artifact.standaloneMarkerRelativePath}"`,
+  `    system formula_opt_bin("${releaseContract.nodeFormula}")/"node", "-e", "require(#{native_module.to_s.dump})"`,
   '    output = shell_output("#{bin}/secly paths")',
   '    assert_match "App data root:", output',
   '  end',
@@ -125,5 +121,5 @@ mkdirSync(dirname(outputPath), { recursive: true })
 writeFileSync(outputPath, `${formula}\n`, 'utf8')
 
 console.log(`Homebrew formula written to ${outputPath}`)
-console.log(`Tarball: ${tarballFileName}`)
+console.log(`Tarball: ${releaseContract.artifact.tarballFileName}`)
 console.log(`SHA256: ${sha256}`)

@@ -126,7 +126,7 @@ describe('VariablesRouteScreenContainer', () => {
           entrySortDirection: 'asc',
           entrySortField: 'name',
           environments: [],
-          environmentsRepository: '',
+          hasLoadedEnvironments: false,
           filteredEntries: [],
           hasLoadedCurrentEntries: true,
           hasPartiallySelectedEntries: false,

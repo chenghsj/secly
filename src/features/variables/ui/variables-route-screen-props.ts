@@ -37,7 +37,7 @@ export function createVariablesEntriesPanelProps({
   entrySortDirection,
   entrySortField,
   environments,
-  environmentsRepository,
+  hasLoadedEnvironments,
   handleScopeChange,
   handleScopePrefetch,
   filteredEntries,
@@ -79,7 +79,7 @@ export function createVariablesEntriesPanelProps({
   entrySortDirection: VariablesEntrySortDirection
   entrySortField: VariablesEntrySortField
   environments: VariablesRouteScreenContainerProps['entriesPanel']['environments']
-  environmentsRepository: string
+  hasLoadedEnvironments: boolean
   handleScopeChange: (nextScope: SettingsScope) => Promise<void>
   handleScopePrefetch: (nextScope: SettingsScope) => Promise<void>
   filteredEntries: VariablesRouteScreenContainerProps['entriesPanel']['filteredEntries']
@@ -152,7 +152,7 @@ export function createVariablesEntriesPanelProps({
     entrySortDirection,
     entrySortField,
     environments,
-    environmentsRepository,
+    hasLoadedEnvironments,
     filteredEntries,
     hasLoadedCurrentEntries,
     hasPartiallySelectedEntries,

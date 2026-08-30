@@ -95,7 +95,7 @@ function createProps() {
     },
     target: {
       environments: [],
-      environmentsRepository: 'acme/repo',
+      hasLoadedEnvironments: true,
       selectedEnvironment: '',
       selectedRepository: 'acme/repo',
     },

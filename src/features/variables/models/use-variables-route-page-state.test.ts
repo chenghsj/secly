@@ -8,7 +8,7 @@ describe('useVariablesRoutePageState', () => {
   it('does not mark the target panel as refreshing during environment-only refreshes', () => {
     const result = useVariablesRoutePageState({
       activeScope: 'environment-variables',
-      environmentsRepository: 'acme/repo',
+      hasLoadedEnvironments: true,
       hasLoadedCurrentEntries: true,
       isRefreshingEntries: false,
       isRefreshingEnvironments: true,
@@ -25,7 +25,7 @@ describe('useVariablesRoutePageState', () => {
   it('keeps the target panel refreshing state for repository refreshes', () => {
     const result = useVariablesRoutePageState({
       activeScope: 'repository-variables',
-      environmentsRepository: 'acme/repo',
+      hasLoadedEnvironments: true,
       hasLoadedCurrentEntries: true,
       isRefreshingEntries: false,
       isRefreshingEnvironments: false,

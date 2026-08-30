@@ -57,7 +57,7 @@ type VariablesEntriesPanelScopeProps = {
 
 type VariablesEntriesPanelTargetProps = {
   environments: Array<{ name: string }>
-  environmentsRepository: string
+  hasLoadedEnvironments: boolean
   selectedEnvironment: string
   selectedRepository: string
 }
@@ -247,7 +247,7 @@ export function VariablesEntriesPanel({
             </EmptyHeader>
           </Empty>
         ) : isEnvironmentScope(scope.activeScope) &&
-          target.environmentsRepository === target.selectedRepository &&
+          target.hasLoadedEnvironments &&
           target.environments.length === 0 ? (
           <Empty>
             <EmptyHeader>

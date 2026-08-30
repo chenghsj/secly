@@ -6,7 +6,7 @@ Secly uses your local GitHub CLI session instead of managing its own OAuth token
 
 ## Requirements
 
-- macOS
+- Apple Silicon Mac (arm64). Intel Macs and Rosetta are not supported.
 - GitHub account with access to the repositories you want to manage
 - GitHub CLI (`gh`)
 - Node.js 20+ and npm only if you want to run Secly from source
@@ -17,8 +17,12 @@ Secly uses your local GitHub CLI session instead of managing its own OAuth token
 
 ```bash
 brew tap chenghsj/secly
+brew trust chenghsj/secly
 brew install secly
 ```
+
+Homebrew 6 requires explicitly trusting third-party taps before installing
+their formulae.
 
 Start Secly with:
 

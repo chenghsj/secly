@@ -1,14 +1,11 @@
 import { useMemo } from 'react'
 import type { FormEvent } from 'react'
-import { toast } from 'sonner'
 import type { AppLocale } from '#/messages'
 import type { EditorTab, SettingsScope } from '#/lib/variables-route-search'
 import {
-  saveBulkEntriesForScope,
-  saveEntryForScope,
-} from '#/features/variables/domain/variables-actions'
-import { tryRefreshDataAfterMutation } from './variables-mutation-refresh'
-import { upsertEntryInScopeStore } from '#/features/variables/domain/variables-scope-strategies'
+  createVariablesTarget,
+  useVariablesMutationWorkflow,
+} from '#/features/variables/mutations/variables-mutation-workflow'
 import {
   formatMessage,
   getBulkPreviewSummary,
@@ -16,40 +13,16 @@ import {
   getEditorTabState,
   getScopeConfig,
   getSingleEntryFormLabels,
-  getTargetLabel,
   isEnvironmentScope,
   isSecretScope,
   parseBulkVariables,
 } from '#/features/variables/models/variables-helpers'
-import type { VariablesStore } from '#/features/variables/state/variables-store'
+import { useVariablesStore } from '#/features/variables/state/variables-store'
+import { useShallow } from 'zustand/react/shallow'
 import type {
   SettingsEntry,
   VariablesMessages,
 } from '#/features/variables/domain/variables-types'
-
-type StoreControls = Pick<
-  VariablesStore,
-  | 'closeEntryEditorImmediately'
-  | 'resetRepositoryScopedData'
-  | 'setBulkInput'
-  | 'setBulkInputError'
-  | 'setEnvironmentSecrets'
-  | 'setEnvironmentSecretsKey'
-  | 'setEnvironmentSelectionError'
-  | 'setEnvironmentVariables'
-  | 'setEnvironmentVariablesKey'
-  | 'setIsBulkSaving'
-  | 'setIsSaving'
-  | 'setName'
-  | 'setNameError'
-  | 'setRepositoryError'
-  | 'setRepositorySecrets'
-  | 'setRepositorySecretsRepository'
-  | 'setRepositoryVariables'
-  | 'setRepositoryVariablesRepository'
-  | 'setValue'
-  | 'setValueError'
->
 
 type EntryEditorContext = {
   activeTab: EditorTab
@@ -69,10 +42,6 @@ type EntryEditorDraft = {
 }
 
 type EntryEditorDependencies = {
-  refreshCurrentEntries: (options?: { forceRefresh?: boolean }) => Promise<void>
-  refreshPageData: (options?: { forceRefresh?: boolean }) => Promise<void>
-  resetGlobalSearchData: () => void
-  store: StoreControls
   variablesMessages: VariablesMessages
 }
 
@@ -88,18 +57,25 @@ export function useVariablesEntryEditorController({
     locale,
   },
   draft: { bulkInput, name, value },
-  dependencies: {
-    refreshCurrentEntries,
-    refreshPageData,
-    resetGlobalSearchData,
-    store,
-    variablesMessages,
-  },
+  dependencies: { variablesMessages },
 }: {
   context: EntryEditorContext
   dependencies: EntryEditorDependencies
   draft: EntryEditorDraft
 }) {
+  const { execute } = useVariablesMutationWorkflow()
+  const store = useVariablesStore(
+    useShallow((state) => ({
+      setBulkInput: state.setBulkInput,
+      setBulkInputError: state.setBulkInputError,
+      setEnvironmentSelectionError: state.setEnvironmentSelectionError,
+      setName: state.setName,
+      setNameError: state.setNameError,
+      setRepositoryError: state.setRepositoryError,
+      setValue: state.setValue,
+      setValueError: state.setValueError,
+    })),
+  )
   const entryEditorScopeConfig = getScopeConfig(
     variablesMessages,
     entryEditorScope,
@@ -237,74 +213,17 @@ export function useVariablesEntryEditorController({
       return
     }
 
-    store.setIsSaving(true)
-
-    try {
-      const result = await saveEntryForScope({
-        environmentName: entryEditorEnvironment,
-        name: name.trim(),
+    await execute({
+      kind: 'entry.save',
+      name: name.trim(),
+      origin: { kind: 'entry-editor' },
+      target: createVariablesTarget({
+        environment: entryEditorEnvironment,
         repository: entryEditorRepository,
         scope: entryEditorScope,
-        value,
-      })
-
-      upsertEntryInScopeStore({
-        entry: result.entry,
-        environmentName: entryEditorEnvironment,
-        repository: entryEditorRepository,
-        scope: entryEditorScope,
-        store,
-      })
-      resetGlobalSearchData()
-      store.closeEntryEditorImmediately()
-      await tryRefreshDataAfterMutation({
-        refreshCurrentEntries,
-        refreshPageData,
-        scope: entryEditorScope,
-      })
-
-      toast.success(
-        formatMessage(
-          result.created
-            ? variablesMessages.feedback.created
-            : variablesMessages.feedback.updated,
-          {
-            entryTitle: entryEditorScopeConfig.entryTitle,
-          },
-        ),
-        {
-          description: formatMessage(
-            isSecretScope(entryEditorScope)
-              ? variablesMessages.feedback.metadataAvailableInTarget
-              : variablesMessages.feedback.savedInTarget,
-            {
-              name: result.entry.name,
-              target: getTargetLabel(
-                entryEditorRepository,
-                entryEditorEnvironment,
-                entryEditorScope,
-              ),
-            },
-          ),
-        },
-      )
-    } catch (error) {
-      toast.error(
-        formatMessage(variablesMessages.errors.saveFailed, {
-          entry: entryEditorScopeConfig.entryLabel,
-        }),
-        {
-          description:
-            error instanceof Error
-              ? error.message
-              : formatMessage(variablesMessages.errors.saveFailed, {
-                  entry: entryEditorScopeConfig.entryLabel,
-                }),
-        },
-      )
-    } finally {
-      store.setIsSaving(false)
-    }
+      }),
+      value,
+    })
   }
 
   async function handleApplyBulkEntries() {
@@ -338,59 +257,15 @@ export function useVariablesEntryEditorController({
       return
     }
 
-    store.setIsBulkSaving(true)
-
-    try {
-      const appliedCount = await saveBulkEntriesForScope({
-        entries: parsedBulk.entries,
-        environmentName: entryEditorEnvironment,
+    await execute({
+      entries: parsedBulk.entries,
+      kind: 'entries.save-bulk',
+      target: createVariablesTarget({
+        environment: entryEditorEnvironment,
         repository: entryEditorRepository,
         scope: entryEditorScope,
-      })
-
-      await tryRefreshDataAfterMutation({
-        refreshCurrentEntries,
-        refreshPageData,
-        scope: entryEditorScope,
-      })
-      resetGlobalSearchData()
-      store.closeEntryEditorImmediately()
-
-      toast.success(variablesMessages.feedback.bulkComplete, {
-        description: formatMessage(
-          variablesMessages.feedback.bulkCompleteDescription,
-          {
-            count: appliedCount,
-            entries: getCountLabel(
-              appliedCount,
-              entryEditorScopeConfig.entryLabel,
-              entryEditorScopeConfig.entryPluralLabel,
-            ),
-            target: getTargetLabel(
-              entryEditorRepository,
-              entryEditorEnvironment,
-              entryEditorScope,
-            ),
-          },
-        ),
-      })
-    } catch (error) {
-      await tryRefreshDataAfterMutation({
-        refreshCurrentEntries,
-        refreshPageData,
-        scope: entryEditorScope,
-      })
-      resetGlobalSearchData()
-
-      toast.error(variablesMessages.feedback.bulkStopped, {
-        description:
-          error instanceof Error
-            ? `${variablesMessages.feedback.bulkStoppedDescription} ${error.message}`
-            : variablesMessages.feedback.bulkStoppedDescription,
-      })
-    } finally {
-      store.setIsBulkSaving(false)
-    }
+      }),
+    })
   }
 
   return {

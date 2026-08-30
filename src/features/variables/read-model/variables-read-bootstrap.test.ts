@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CLI_LOGIN_COMMAND } from '#/lib/product'
-
-import { loadVariablesRouteData } from './variables-route-loader'
+import { createVariablesReadBootstrapLoader } from '#/features/variables/read-model/variables-read-bootstrap'
 
 const mocks = vi.hoisted(() => ({
   getEnvironmentSecrets: vi.fn(),
@@ -18,21 +17,15 @@ vi.mock('@tanstack/react-router', () => ({
   redirect: mocks.redirect,
 }))
 
-vi.mock('#/server/gh-auth.functions', () => ({
-  refreshLocalGhAuthStatus: mocks.refreshLocalGhAuthStatus,
-}))
-
-vi.mock('#/server/gh-actions-settings.functions', () => ({
+const loadVariablesReadBootstrap = createVariablesReadBootstrapLoader({
   getEnvironmentSecrets: mocks.getEnvironmentSecrets,
   getEnvironmentVariables: mocks.getEnvironmentVariables,
+  getManageableRepositories: mocks.getManageableRepositories,
   getRepositoryEnvironments: mocks.getRepositoryEnvironments,
   getRepositorySecrets: mocks.getRepositorySecrets,
-}))
-
-vi.mock('#/server/gh-repository-variables.functions', () => ({
-  getManageableRepositories: mocks.getManageableRepositories,
   getRepositoryVariables: mocks.getRepositoryVariables,
-}))
+  refreshAuthStatus: mocks.refreshLocalGhAuthStatus,
+})
 
 function createAuthStatus(authenticated = true) {
   return {
@@ -144,12 +137,12 @@ beforeEach(() => {
   ])
 })
 
-describe('loadVariablesRouteData', () => {
+describe('loadVariablesReadBootstrap', () => {
   it('redirects unauthenticated users to connect before loading repositories', async () => {
     mocks.refreshLocalGhAuthStatus.mockResolvedValue(createAuthStatus(false))
 
     await expect(
-      loadVariablesRouteData({ scope: 'repository-variables' }),
+      loadVariablesReadBootstrap({ scope: 'repository-variables' }),
     ).rejects.toEqual({ to: '/connect' })
 
     expect(mocks.redirect).toHaveBeenCalledWith({ to: '/connect' })
@@ -157,7 +150,7 @@ describe('loadVariablesRouteData', () => {
   })
 
   it('preloads repository variables for the requested repository scope', async () => {
-    const data = await loadVariablesRouteData({
+    const data = await loadVariablesReadBootstrap({
       repository: 'cheng/bar',
       scope: 'repository-variables',
     })
@@ -175,7 +168,7 @@ describe('loadVariablesRouteData', () => {
   })
 
   it('preloads repository secrets for the repository secrets scope', async () => {
-    const data = await loadVariablesRouteData({
+    const data = await loadVariablesReadBootstrap({
       repository: 'cheng/foo',
       scope: 'repository-secrets',
     })
@@ -192,7 +185,7 @@ describe('loadVariablesRouteData', () => {
   })
 
   it('falls back to the first available repository and first populated environment for environment variables', async () => {
-    const data = await loadVariablesRouteData({
+    const data = await loadVariablesReadBootstrap({
       environment: 'missing-env',
       repository: 'cheng/missing',
       scope: 'environment-variables',
@@ -228,7 +221,7 @@ describe('loadVariablesRouteData', () => {
       },
     ])
 
-    const data = await loadVariablesRouteData({
+    const data = await loadVariablesReadBootstrap({
       repository: 'cheng/foo',
       scope: 'environment-variables',
     })
@@ -261,7 +254,7 @@ describe('loadVariablesRouteData', () => {
       },
     ])
 
-    const data = await loadVariablesRouteData({
+    const data = await loadVariablesReadBootstrap({
       environment: 'missing',
       repository: 'cheng/foo',
       scope: 'environment-secrets',

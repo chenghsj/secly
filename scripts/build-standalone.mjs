@@ -5,11 +5,13 @@ import { build } from 'esbuild'
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { loadReleaseContract } from './release-contract.mjs'
 
 const currentFile = fileURLToPath(import.meta.url)
 const scriptDir = dirname(currentFile)
 const repoRoot = resolve(scriptDir, '..')
-const outputRoot = resolve(repoRoot, 'dist/package')
+const releaseContract = loadReleaseContract({ repoRoot })
+const outputRoot = releaseContract.paths.standaloneRoot
 const runtimeOutputFile = resolve(outputRoot, 'src/cli/run-cli.mjs')
 const bundledServerOutputFile = resolve(outputRoot, 'dist/server/server.js')
 const rootPackageJson = JSON.parse(
@@ -35,7 +37,7 @@ function runCommand(command, args) {
 function createStandalonePackageJson() {
   return {
     name: rootPackageJson.name,
-    version: rootPackageJson.version ?? '0.0.0-dev',
+    version: releaseContract.version,
     private: false,
     type: 'module',
     description: rootPackageJson.description ?? 'Standalone Secly runtime',
@@ -120,10 +122,10 @@ cpSync(
     repoRoot,
     'node_modules/better-sqlite3/build/Release/better_sqlite3.node',
   ),
-  resolve(outputRoot, 'build/Release/better_sqlite3.node'),
+  releaseContract.paths.nativeModulePath,
 )
 cpSync(resolve(repoRoot, 'README.md'), resolve(outputRoot, 'README.md'))
-writeFileSync(resolve(outputRoot, '.secly-standalone'), '', 'utf8')
+writeFileSync(releaseContract.paths.standaloneMarkerPath, '', 'utf8')
 
 writeFileSync(
   resolve(outputRoot, 'package.json'),

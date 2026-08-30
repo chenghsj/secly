@@ -4,19 +4,14 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { loadReleaseContract } from './release-contract.mjs'
 
 const currentFile = fileURLToPath(import.meta.url)
 const scriptDir = dirname(currentFile)
 const repoRoot = resolve(scriptDir, '..')
-const releaseRoot = resolve(repoRoot, 'dist/release')
-const tapOutputRoot = resolve(releaseRoot, 'homebrew-tap')
-const tapFormulaOutputPath = resolve(tapOutputRoot, 'Formula/secly.rb')
 const rootPackageJson = JSON.parse(
   readFileSync(resolve(repoRoot, 'package.json'), 'utf8'),
 )
-
-const version = rootPackageJson.version ?? '0.0.0-dev'
-const artifactBaseName = `secly-${version}-standalone`
 
 function parseArgs(argv) {
   const values = new Map()
@@ -63,14 +58,18 @@ function parseTap(input) {
     )
   }
 
+  const tapName = repo.startsWith('homebrew-')
+    ? repo.slice('homebrew-'.length)
+    : repo
+
   return {
     owner,
     repo,
-    tap: `${owner}/${repo}`,
+    tap: `${owner}/${tapName}`,
   }
 }
 
-function createTapReadme({ homepage, projectRepo, tap }) {
+function createTapReadme({ artifactFileName, homepage, projectRepo, tap }) {
   return `# ${tap}
 
 Official Homebrew tap for Secly.
@@ -81,6 +80,7 @@ This repository contains the Homebrew formula for installing Secly from the comm
 
 \`\`\`bash
 brew tap ${tap}
+brew trust ${tap}
 brew install secly
 \`\`\`
 
@@ -107,7 +107,7 @@ After publishing a new Secly release artifact, regenerate the tap scaffold from 
 
 - Project: ${homepage}
 - Releases: ${projectRepo ? `https://github.com/${projectRepo}/releases` : homepage}
-- Release artifact: ${artifactBaseName}.tar.gz
+- Release artifact: ${artifactFileName}
 `
 }
 
@@ -155,23 +155,30 @@ if ((!url && !githubRepo) || !tapInput) {
   )
 }
 
-const { tap } = parseTap(tapInput)
+const releaseContract = loadReleaseContract({
+  githubRepository: githubRepo,
+  releaseTag,
+  repoRoot,
+  tapRepository: tapInput,
+})
+const { tap } = parseTap(releaseContract.github.tapRepository)
+const { tapFormulaPath, tapScaffoldPath } = releaseContract.paths
 const homepage =
   args.get('homepage') ??
   (githubRepo
     ? `https://github.com/${githubRepo}`
     : (rootPackageJson.homepage ?? url))
 
-rmSync(tapOutputRoot, { force: true, recursive: true })
-mkdirSync(resolve(tapOutputRoot, 'Formula'), { recursive: true })
-mkdirSync(resolve(tapOutputRoot, '.github/workflows'), { recursive: true })
+rmSync(tapScaffoldPath, { force: true, recursive: true })
+mkdirSync(resolve(tapScaffoldPath, 'Formula'), { recursive: true })
+mkdirSync(resolve(tapScaffoldPath, '.github/workflows'), { recursive: true })
 
 const formulaArgs = [
   resolve(scriptDir, 'build-homebrew-formula.mjs'),
   '--homepage',
   homepage,
   '--output',
-  tapFormulaOutputPath,
+  tapFormulaPath,
 ]
 
 if (url) {
@@ -187,17 +194,22 @@ if (url) {
 runCommand(process.execPath, formulaArgs)
 
 writeFileSync(
-  resolve(tapOutputRoot, 'README.md'),
-  `${createTapReadme({ homepage, projectRepo: githubRepo ?? null, tap })}\n`,
+  resolve(tapScaffoldPath, 'README.md'),
+  `${createTapReadme({
+    artifactFileName: releaseContract.artifact.tarballFileName,
+    homepage,
+    projectRepo: githubRepo ?? null,
+    tap,
+  })}\n`,
   'utf8',
 )
 
 writeFileSync(
-  resolve(tapOutputRoot, '.github/workflows/validate.yml'),
+  resolve(tapScaffoldPath, '.github/workflows/validate.yml'),
   `${createTapWorkflow()}\n`,
   'utf8',
 )
 
-console.log(`Homebrew tap scaffold ready at ${tapOutputRoot}`)
-console.log(`Formula path: ${tapFormulaOutputPath}`)
+console.log(`Homebrew tap scaffold ready at ${tapScaffoldPath}`)
+console.log(`Formula path: ${tapFormulaPath}`)
 console.log(`Tap: ${tap}`)

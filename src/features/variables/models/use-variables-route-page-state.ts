@@ -9,7 +9,7 @@ import type { VariablesMessages } from '#/features/variables/domain/variables-ty
 
 export function useVariablesRoutePageState({
   activeScope,
-  environmentsRepository,
+  hasLoadedEnvironments,
   hasLoadedCurrentEntries,
   isRefreshingEntries,
   isRefreshingEnvironments,
@@ -19,7 +19,7 @@ export function useVariablesRoutePageState({
   variablesMessages,
 }: {
   activeScope: SettingsScope
-  environmentsRepository: string
+  hasLoadedEnvironments: boolean
   hasLoadedCurrentEntries: boolean
   isRefreshingEntries: boolean
   isRefreshingEnvironments: boolean
@@ -51,7 +51,7 @@ export function useVariablesRoutePageState({
     Boolean(selectedRepository) &&
     (!isEnvironmentScope(activeScope)
       ? !hasLoadedCurrentEntries
-      : environmentsRepository !== selectedRepository ||
+      : !hasLoadedEnvironments ||
         (!selectedEnvironment && isRefreshingEnvironments) ||
         (Boolean(selectedEnvironment) && !hasLoadedCurrentEntries))
   const isPageRefreshing =

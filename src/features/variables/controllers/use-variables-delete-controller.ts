@@ -2,71 +2,23 @@ import { useEffect } from 'react'
 import { toast } from 'sonner'
 import type { SettingsScope } from '#/lib/variables-route-search'
 import {
-  deleteEntryForScope,
-  deleteEnvironmentForRepository,
-} from '#/features/variables/domain/variables-actions'
-import { removeEntriesFromScopeStore } from '#/features/variables/domain/variables-scope-strategies'
+  createVariablesTarget,
+  useVariablesMutationWorkflow,
+} from '#/features/variables/mutations/variables-mutation-workflow'
 import {
   buildPendingDeleteStateCopy,
-  formatMessage,
-  getCountLabel,
-  getScopeConfig,
   getTargetLabel,
   isEnvironmentScope,
 } from '#/features/variables/models/variables-helpers'
-import { tryRefreshDataAfterMutation } from './variables-mutation-refresh'
-import type { VariablesStore } from '#/features/variables/state/variables-store'
+import { useVariablesStore } from '#/features/variables/state/variables-store'
+import { useShallow } from 'zustand/react/shallow'
 import type {
   PendingDeleteState,
   VariablesMessages,
 } from '#/features/variables/domain/variables-types'
-import type { GhEnvironmentSummary } from '#/server/gh-actions-settings.server'
-
-type StoreControls = Pick<
-  VariablesStore,
-  | 'closeEntryEditorImmediately'
-  | 'closeEnvironmentCreateImmediately'
-  | 'setDeleteConfirmationValue'
-  | 'setEnvironmentSecrets'
-  | 'setEnvironmentSecretsKey'
-  | 'setEnvironmentSelectionError'
-  | 'setEnvironmentVariables'
-  | 'setEnvironmentVariablesKey'
-  | 'setEnvironments'
-  | 'setIsDeletingEntries'
-  | 'setIsDeletingEnvironment'
-  | 'setPendingDelete'
-  | 'setRepositorySecrets'
-  | 'setRepositorySecretsRepository'
-  | 'setRepositoryVariables'
-  | 'setRepositoryVariablesRepository'
-  | 'setSelectedEntryNames'
->
-
-type OrchestrationControls = {
-  clearEnvironmentEditing: () => void
-  clearTableEditing: () => void
-  loadEnvironmentSecretsForSelection: (
-    repository: string,
-    environmentName: string,
-  ) => Promise<void>
-  loadEnvironmentVariablesForSelection: (
-    repository: string,
-    environmentName: string,
-  ) => Promise<void>
-  refreshCurrentEntries: (options?: { forceRefresh?: boolean }) => Promise<void>
-  refreshPageData: (options?: { forceRefresh?: boolean }) => Promise<void>
-  resetGlobalSearchData: () => void
-  updateVariablesSearch: (
-    nextValues: { environment?: string },
-    options?: { replace?: boolean },
-  ) => Promise<void>
-}
 
 type DeleteControllerSelection = {
   activeScope: SettingsScope
-  editingEntryName: string | null
-  environments: GhEnvironmentSummary[]
   hasSelectedEntries: boolean
   selectedEntryNames: string[]
   selectedEnvironment: string
@@ -82,8 +34,6 @@ type DeleteControllerState = {
 }
 
 type DeleteControllerDependencies = {
-  orchestration: OrchestrationControls
-  store: StoreControls
   variablesMessages: VariablesMessages
 }
 
@@ -170,11 +120,9 @@ export function shouldClearPendingDeleteOnOpenChange({
 }
 
 export function useVariablesDeleteController({
-  dependencies: { orchestration, store, variablesMessages },
+  dependencies: { variablesMessages },
   selection: {
     activeScope,
-    editingEntryName,
-    environments,
     hasSelectedEntries,
     selectedEntryNames,
     selectedEnvironment,
@@ -192,6 +140,14 @@ export function useVariablesDeleteController({
   selection: DeleteControllerSelection
   state: DeleteControllerState
 }) {
+  const { execute } = useVariablesMutationWorkflow()
+  const store = useVariablesStore(
+    useShallow((storeState) => ({
+      setDeleteConfirmationValue: storeState.setDeleteConfirmationValue,
+      setEnvironmentSelectionError: storeState.setEnvironmentSelectionError,
+      setPendingDelete: storeState.setPendingDelete,
+    })),
+  )
   const isDeleteConfirming = isDeletingEntries || isDeletingEnvironment
   const { setDeleteConfirmationValue, setPendingDelete } = store
 
@@ -260,186 +216,27 @@ export function useVariablesDeleteController({
   async function confirmDeleteEntries(
     deleteRequest: Extract<PendingDeleteState, { kind: 'entries' }>,
   ) {
-    const deleteScopeConfig = getScopeConfig(
-      variablesMessages,
-      deleteRequest.scope,
-    )
-    const deletedNames: string[] = []
-
-    store.setIsDeletingEntries(true)
-
-    try {
-      for (const entryName of deleteRequest.entryNames) {
-        await deleteEntryForScope(deleteRequest, entryName)
-        deletedNames.push(entryName)
-      }
-
-      removeEntriesFromScopeStore({
-        deletedNames,
+    await execute({
+      kind: 'entries.delete',
+      names: deleteRequest.entryNames,
+      target: createVariablesTarget({
+        environment: deleteRequest.environmentName,
+        repository: deleteRequest.repository,
         scope: deleteRequest.scope,
-        store,
-      })
-      orchestration.resetGlobalSearchData()
-      await tryRefreshDataAfterMutation({
-        refreshCurrentEntries: orchestration.refreshCurrentEntries,
-        refreshPageData: orchestration.refreshPageData,
-        scope: deleteRequest.scope,
-      })
-      store.setSelectedEntryNames((current) =>
-        current.filter((selectedName) => !deletedNames.includes(selectedName)),
-      )
-
-      if (editingEntryName && deletedNames.includes(editingEntryName)) {
-        store.closeEntryEditorImmediately()
-      }
-
-      orchestration.clearTableEditing()
-
-      toast.success(
-        formatMessage(variablesMessages.feedback.entriesDeleted, {
-          count: deletedNames.length,
-          entries: getCountLabel(
-            deletedNames.length,
-            deleteScopeConfig.entryLabel,
-            deleteScopeConfig.entryPluralLabel,
-          ),
-        }),
-        {
-          description: formatMessage(
-            variablesMessages.feedback.entriesDeletedDescription,
-            {
-              count: deletedNames.length,
-              entries: getCountLabel(
-                deletedNames.length,
-                deleteScopeConfig.entryLabel,
-                deleteScopeConfig.entryPluralLabel,
-              ),
-              target: deleteRequest.targetLabel,
-            },
-          ),
-        },
-      )
-      setPendingDelete(null)
-    } catch (error) {
-      if (deletedNames.length > 0) {
-        removeEntriesFromScopeStore({
-          deletedNames,
-          scope: deleteRequest.scope,
-          store,
-        })
-        orchestration.resetGlobalSearchData()
-        await tryRefreshDataAfterMutation({
-          refreshCurrentEntries: orchestration.refreshCurrentEntries,
-          refreshPageData: orchestration.refreshPageData,
-          scope: deleteRequest.scope,
-        })
-        store.setSelectedEntryNames((current) =>
-          current.filter(
-            (selectedName) => !deletedNames.includes(selectedName),
-          ),
-        )
-
-        if (editingEntryName && deletedNames.includes(editingEntryName)) {
-          store.closeEntryEditorImmediately()
-        }
-      }
-
-      toast.error(
-        formatMessage(variablesMessages.errors.deleteSelectedFailed, {
-          entries: getCountLabel(
-            deleteRequest.entryNames.length,
-            deleteScopeConfig.entryLabel,
-            deleteScopeConfig.entryPluralLabel,
-          ),
-        }),
-        {
-          description:
-            error instanceof Error
-              ? error.message
-              : formatMessage(variablesMessages.errors.deleteSelectedFailed, {
-                  entries: getCountLabel(
-                    deleteRequest.entryNames.length,
-                    deleteScopeConfig.entryLabel,
-                    deleteScopeConfig.entryPluralLabel,
-                  ),
-                }),
-        },
-      )
-      setPendingDelete(null)
-    } finally {
-      store.setIsDeletingEntries(false)
-    }
+      }),
+      targetLabel: deleteRequest.targetLabel,
+    })
   }
 
   async function confirmDeleteEnvironment(
     deleteRequest: Extract<PendingDeleteState, { kind: 'environment' }>,
   ) {
-    store.setIsDeletingEnvironment(true)
-
-    try {
-      await deleteEnvironmentForRepository({
-        environmentName: deleteRequest.environmentName,
-        repository: deleteRequest.repository,
-      })
-
-      const remainingEnvironments = environments.filter(
-        (environment) => environment.name !== deleteRequest.environmentName,
-      )
-      const nextEnvironment = remainingEnvironments[0]?.name ?? ''
-
-      orchestration.resetGlobalSearchData()
-      store.setEnvironments(remainingEnvironments)
-      store.setEnvironmentVariables([])
-      store.setEnvironmentVariablesKey('')
-      store.setEnvironmentSecrets([])
-      store.setEnvironmentSecretsKey('')
-      store.closeEntryEditorImmediately()
-      orchestration.clearTableEditing()
-      orchestration.clearEnvironmentEditing()
-      store.closeEnvironmentCreateImmediately()
-      await orchestration.updateVariablesSearch(
-        {
-          environment: nextEnvironment || undefined,
-        },
-        {
-          replace: true,
-        },
-      )
-
-      if (nextEnvironment) {
-        if (activeScope === 'environment-variables') {
-          await orchestration.loadEnvironmentVariablesForSelection(
-            deleteRequest.repository,
-            nextEnvironment,
-          )
-        } else {
-          await orchestration.loadEnvironmentSecretsForSelection(
-            deleteRequest.repository,
-            nextEnvironment,
-          )
-        }
-      }
-
-      toast.success(variablesMessages.feedback.environmentDeleted, {
-        description: formatMessage(
-          variablesMessages.feedback.environmentDeletedDescription,
-          {
-            name: deleteRequest.environmentName,
-            repository: deleteRequest.repository,
-          },
-        ),
-      })
-      setPendingDelete(null)
-    } catch (error) {
-      toast.error(variablesMessages.errors.deleteEnvironmentFailed, {
-        description:
-          error instanceof Error
-            ? error.message
-            : variablesMessages.errors.deleteEnvironmentFailed,
-      })
-    } finally {
-      store.setIsDeletingEnvironment(false)
-    }
+    await execute({
+      kind: 'environment.delete',
+      name: deleteRequest.environmentName,
+      repository: deleteRequest.repository,
+      scope: activeScope,
+    })
   }
 
   async function handleConfirmDelete() {

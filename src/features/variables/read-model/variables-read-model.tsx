@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef } from 'react'
+import type { ReactNode } from 'react'
 import { toast } from 'sonner'
 import {
   createManagedRequestController,
@@ -8,24 +9,33 @@ import type {
   SettingsScope,
   VariablesSearch,
 } from '#/lib/variables-route-search'
-import {
-  getEnvironmentSecrets,
-  getEnvironmentVariables,
-  getRepositoryEnvironments,
-  getRepositorySecrets,
-} from '#/server/gh-actions-settings.functions'
-import {
-  getManageableRepositories,
-  getRepositoryVariables,
-} from '#/server/gh-repository-variables.functions'
+import { mergeVariablesSearchUpdate } from '#/lib/variables-route-search'
 import type {
-  EntryEditorContext,
   GlobalSearchLoadResult,
+  SettingsEntry,
+  VariablesLoaderData,
   VariablesMessages,
 } from '#/features/variables/domain/variables-types'
-import { getVariablesPagePrefetchCache } from '#/features/variables/state/variables-session-cache'
+import type {
+  GhActionsSecret,
+  GhActionsVariable,
+  GhEnvironmentSummary,
+} from '#/server/gh-actions-settings.server'
+import type {
+  GhRepositorySummary,
+  GhRepositoryVariable,
+} from '#/server/gh-repository-variables.server'
+import {
+  getVariablesPagePrefetchCache,
+  readVariablesPageDataSnapshot,
+  writeVariablesPageDataSnapshot,
+} from '#/features/variables/state/variables-session-cache'
 import type { VariablesStore } from '#/features/variables/state/variables-store'
-import { requestCloseEntryEditor as requestCloseVariablesEntryEditor } from '#/features/variables/domain/variables-entry-editor'
+import {
+  VariablesStoreProvider,
+  createVariablesStoreInitialState,
+} from '#/features/variables/state/variables-store'
+import { useVariablesRouteStore } from '#/features/variables/state/use-variables-route-store'
 import {
   applyEnvironmentViewChange,
   applyRepositoryViewChange,
@@ -35,10 +45,42 @@ import {
   createGlobalSearchResults,
   formatMessage,
   getScopeConfig,
+  getVariablesPageDataSnapshotKey,
   isEnvironmentScope,
   shouldPreserveSelectedEnvironmentOnScopeSwitch,
 } from '#/features/variables/models/variables-helpers'
-import { hasLoadedEntriesForScope } from '#/features/variables/models/variables-page-derivations'
+import {
+  getCurrentEntriesForScope,
+  hasLoadedEntriesForScope,
+  resolveSelectedEnvironment,
+  resolveSelectedRepository,
+} from '#/features/variables/models/variables-page-derivations'
+
+export type VariablesReadBootstrap = VariablesLoaderData
+
+export type VariablesReadSource = {
+  getEnvironmentSecrets: (options: {
+    data: { environmentName: string; repository: string }
+    signal?: AbortSignal
+  }) => Promise<GhActionsSecret[]>
+  getEnvironmentVariables: (options: {
+    data: { environmentName: string; repository: string }
+    signal?: AbortSignal
+  }) => Promise<GhActionsVariable[]>
+  getManageableRepositories: () => Promise<GhRepositorySummary[]>
+  getRepositoryEnvironments: (options: {
+    data: { repository: string }
+    signal?: AbortSignal
+  }) => Promise<GhEnvironmentSummary[]>
+  getRepositorySecrets: (options: {
+    data: { repository: string }
+    signal?: AbortSignal
+  }) => Promise<GhActionsSecret[]>
+  getRepositoryVariables: (options: {
+    data: { repository: string }
+    signal?: AbortSignal
+  }) => Promise<GhRepositoryVariable[]>
+}
 
 const managedRequestKinds = [
   'global-search',
@@ -81,52 +123,7 @@ type NavigateVariablesSearch = (options: {
   search: (previous: VariablesSearch) => VariablesSearch
 }) => Promise<void>
 
-type VariablesOrchestrationStore = Pick<
-  VariablesStore,
-  | 'clearEnvironmentEditing'
-  | 'clearGlobalSearchData'
-  | 'clearTableEditing'
-  | 'closeEntryEditorImmediately'
-  | 'closeEnvironmentCreateImmediately'
-  | 'environmentSecrets'
-  | 'environmentSecretsKey'
-  | 'environmentVariables'
-  | 'environmentVariablesKey'
-  | 'environments'
-  | 'environmentsRepository'
-  | 'globalSearchRepository'
-  | 'isEntryEditorOpen'
-  | 'isEnvironmentCreateOpen'
-  | 'repositorySecrets'
-  | 'repositorySecretsRepository'
-  | 'repositoryVariables'
-  | 'repositoryVariablesRepository'
-  | 'resetRepositoryScopedData'
-  | 'setEnvironmentSecrets'
-  | 'setEnvironmentSecretsKey'
-  | 'setEnvironmentSelectionError'
-  | 'setEnvironmentVariables'
-  | 'setEnvironmentVariablesKey'
-  | 'setEnvironments'
-  | 'setEnvironmentsRepository'
-  | 'setGlobalSearchError'
-  | 'setGlobalSearchRepository'
-  | 'setGlobalSearchResults'
-  | 'setIsGlobalSearchDialogOpen'
-  | 'setIsGlobalSearchLoading'
-  | 'setIsRefreshingEntries'
-  | 'setIsRefreshingEnvironments'
-  | 'setIsRefreshingRepositories'
-  | 'setRepositoryError'
-  | 'setRepositories'
-  | 'setRepositorySecrets'
-  | 'setRepositorySecretsRepository'
-  | 'setRepositoryVariables'
-  | 'setRepositoryVariablesRepository'
-  | 'shouldRestoreGlobalSearchAfterEditorClose'
->
-
-type VariablesOrchestrationContext = {
+type VariablesReadRuntimeContext = {
   activeScope: SettingsScope
   allowSnapshotRestore: boolean
   authIdentity: string
@@ -136,20 +133,20 @@ type VariablesOrchestrationContext = {
   statusAuthenticated: boolean
   trimmedGlobalSearchQuery: string
   variablesMessages: VariablesMessages
+  source: VariablesReadSource
 }
 
-type VariablesOrchestrationNavigation = {
+type VariablesReadRuntimeNavigation = {
   navigate: NavigateVariablesSearch
   updateVariablesSearch: UpdateVariablesSearch
 }
 
-type VariablesOrchestrationParams = {
-  context: VariablesOrchestrationContext
-  navigation: VariablesOrchestrationNavigation
-  store: VariablesOrchestrationStore
+type VariablesReadRuntimeParams = {
+  context: VariablesReadRuntimeContext
+  navigation: VariablesReadRuntimeNavigation
 }
 
-export function useVariablesOrchestration({
+export function useVariablesReadModelImplementation({
   context: {
     activeScope,
     allowSnapshotRestore,
@@ -160,58 +157,60 @@ export function useVariablesOrchestration({
     statusAuthenticated,
     trimmedGlobalSearchQuery,
     variablesMessages,
+    source,
   },
   navigation: { navigate, updateVariablesSearch },
-  store: {
-    clearEnvironmentEditing,
-    clearGlobalSearchData,
-    clearTableEditing,
-    closeEntryEditorImmediately,
-    closeEnvironmentCreateImmediately,
-    environmentSecrets,
-    environmentSecretsKey,
-    environmentVariables,
-    environmentVariablesKey,
-    environments,
-    environmentsRepository,
-    globalSearchRepository,
-    isEntryEditorOpen,
-    isEnvironmentCreateOpen,
-    repositorySecrets,
-    repositorySecretsRepository,
-    repositoryVariables,
-    repositoryVariablesRepository,
+}: VariablesReadRuntimeParams) {
+  const {
+    editorActions: {
+      closeEntryEditorImmediately,
+      closeEnvironmentCreateImmediately,
+    },
     resetRepositoryScopedData,
-    setEnvironmentSecrets,
-    setEnvironmentSecretsKey,
-    setEnvironmentSelectionError,
-    setEnvironmentVariables,
-    setEnvironmentVariablesKey,
-    setEnvironments,
-    setEnvironmentsRepository,
-    setGlobalSearchError,
-    setGlobalSearchRepository,
-    setGlobalSearchResults,
-    setIsGlobalSearchDialogOpen,
-    setIsGlobalSearchLoading,
-    setIsRefreshingEntries,
-    setIsRefreshingEnvironments,
-    setIsRefreshingRepositories,
-    setRepositories,
-    setRepositoryError,
-    setRepositorySecrets,
-    setRepositorySecretsRepository,
-    setRepositoryVariables,
-    setRepositoryVariablesRepository,
-    shouldRestoreGlobalSearchAfterEditorClose,
-  },
-}: VariablesOrchestrationParams) {
+    resourceActions: {
+      setEnvironmentSecrets,
+      setEnvironmentSecretsKey,
+      setEnvironmentVariables,
+      setEnvironmentVariablesKey,
+      setEnvironments,
+      setEnvironmentsRepository,
+      setRepositories,
+      setRepositorySecrets,
+      setRepositorySecretsRepository,
+      setRepositoryVariables,
+      setRepositoryVariablesRepository,
+    },
+    resourceState: {
+      environmentSecrets,
+      environmentSecretsKey,
+      environmentVariables,
+      environmentVariablesKey,
+      environments,
+      environmentsRepository,
+      repositorySecrets,
+      repositorySecretsRepository,
+      repositoryVariables,
+      repositoryVariablesRepository,
+    },
+    uiActions: {
+      clearEnvironmentEditing,
+      clearGlobalSearchData,
+      clearTableEditing,
+      setEnvironmentSelectionError,
+      setGlobalSearchError,
+      setGlobalSearchRepository,
+      setGlobalSearchResults,
+      setIsGlobalSearchLoading,
+      setIsRefreshingEntries,
+      setIsRefreshingEnvironments,
+      setIsRefreshingRepositories,
+      setRepositoryError,
+    },
+    uiState: { globalSearchRepository },
+  } = useVariablesRouteStore()
   const selectedRepositoryRef = useRef(selectedRepository)
   const selectedEnvironmentRef = useRef(selectedEnvironment)
   const pageRefreshInFlightRef = useRef(false)
-  const refreshPageDataRef = useRef<
-    ((options?: { forceRefresh?: boolean }) => Promise<void>) | null
-  >(null)
   const prefetchedCacheRef = useRef<ReturnType<
     typeof getVariablesPagePrefetchCache
   > | null>(null)
@@ -382,116 +381,11 @@ export function useVariablesOrchestration({
     return stableSelectedEnvironment
   }
 
-  function hydratePrefetchedRepositoryVariables(repository: string) {
-    const cachedVariables =
-      prefetchedRepositoryVariablesRef.current.get(repository)
-
-    if (!cachedVariables) {
-      return false
-    }
-
-    setRepositoryVariables(cachedVariables)
-    setRepositoryVariablesRepository(repository)
-
-    return true
-  }
-
-  function hydratePrefetchedRepositorySecrets(repository: string) {
-    const cachedSecrets = prefetchedRepositorySecretsRef.current.get(repository)
-
-    if (!cachedSecrets) {
-      return false
-    }
-
-    setRepositorySecrets(cachedSecrets)
-    setRepositorySecretsRepository(repository)
-
-    return true
-  }
-
-  function hydratePrefetchedEnvironments(
-    repository: string,
-    preferredEnvironmentName = selectedEnvironment,
-  ) {
-    const cachedEnvironments = prefetchedEnvironmentsRef.current.get(repository)
-
-    if (!cachedEnvironments) {
-      return ''
-    }
-
-    return applyLoadedEnvironmentsToStore(
-      repository,
-      cachedEnvironments,
-      preferredEnvironmentName,
-      {
-        syncSearch: false,
-      },
-    )
-  }
-
-  function hydratePrefetchedEnvironmentVariables(
-    repository: string,
-    environmentName: string,
-  ) {
-    const environmentKey = `${repository}:${environmentName}`
-    const cachedVariables =
-      prefetchedEnvironmentVariablesRef.current.get(environmentKey)
-
-    if (!cachedVariables) {
-      return false
-    }
-
-    setEnvironmentVariables(cachedVariables)
-    setEnvironmentVariablesKey(environmentKey)
-
-    return true
-  }
-
-  function hydratePrefetchedEnvironmentSecrets(
-    repository: string,
-    environmentName: string,
-  ) {
-    const environmentKey = `${repository}:${environmentName}`
-    const cachedSecrets =
-      prefetchedEnvironmentSecretsRef.current.get(environmentKey)
-
-    if (!cachedSecrets) {
-      return false
-    }
-
-    setEnvironmentSecrets(cachedSecrets)
-    setEnvironmentSecretsKey(environmentKey)
-
-    return true
-  }
-
   function abortAllManagedRequests() {
     abortManagedRequests()
     setIsRefreshingEntries(false)
     setIsRefreshingEnvironments(false)
     setIsGlobalSearchLoading(false)
-  }
-
-  function requestCloseEntryEditor() {
-    requestCloseVariablesEntryEditor(
-      {
-        closeEntryEditorImmediately,
-        setIsGlobalSearchDialogOpen,
-      },
-      {
-        isEntryEditorOpen,
-        shouldRestoreGlobalSearchAfterEditorClose,
-        trimmedGlobalSearchQuery,
-      },
-    )
-  }
-
-  function requestCloseEnvironmentCreate() {
-    if (!isEnvironmentCreateOpen) {
-      return
-    }
-
-    closeEnvironmentCreateImmediately()
   }
 
   function showLoadError(subject: string, error: unknown) {
@@ -504,6 +398,61 @@ export function useVariablesOrchestration({
             : formatMessage(variablesMessages.errors.loadFailed, { subject }),
       },
     )
+  }
+
+  async function loadCachedResource<T>({
+    cache,
+    cacheKey,
+    commit,
+    execute,
+    forceRefresh = false,
+    kind,
+    onError,
+    onFinish,
+    onStart,
+    prefetchOnly = false,
+  }: {
+    cache: {
+      get: (key: string) => T | undefined
+      set: (key: string, value: T) => void
+    }
+    cacheKey: string
+    commit: (value: T) => void
+    execute: (signal: AbortSignal) => Promise<T>
+    forceRefresh?: boolean
+    kind: (typeof prefetchRequestKinds)[number]
+    onError: (error: unknown) => void
+    onFinish: () => void
+    onStart: () => void
+    prefetchOnly?: boolean
+  }) {
+    const cached = cache.get(cacheKey)
+
+    if (cached !== undefined && !forceRefresh) {
+      if (!prefetchOnly) {
+        commit(cached)
+      }
+      return cached
+    }
+
+    const runRequest = prefetchOnly
+      ? prefetchRequestsRef.current.runManagedRequest
+      : runManagedRequest
+
+    return runRequest({
+      execute,
+      kind,
+      onError: prefetchOnly ? undefined : onError,
+      onFinish: prefetchOnly ? undefined : onFinish,
+      onStart: prefetchOnly ? undefined : onStart,
+      onSuccess: (value) => {
+        cache.set(cacheKey, value)
+        if (!prefetchOnly) {
+          commit(value)
+        }
+      },
+      requestKey: cacheKey,
+    })
   }
 
   async function loadRepositoryVariablesForRepository(
@@ -523,48 +472,29 @@ export function useVariablesOrchestration({
       return
     }
 
-    const cachedVariables =
-      prefetchedRepositoryVariablesRef.current.get(repository)
-
-    if (cachedVariables && !forceRefresh) {
-      if (!prefetchOnly) {
-        setRepositoryVariables(cachedVariables)
+    await loadCachedResource({
+      cache: prefetchedRepositoryVariablesRef.current,
+      cacheKey: repository,
+      commit: (nextVariables) => {
+        setRepositoryVariables(nextVariables)
         setRepositoryVariablesRepository(repository)
-      }
-      return
-    }
-
-    const runRequest = prefetchOnly
-      ? prefetchRequestsRef.current.runManagedRequest
-      : runManagedRequest
-
-    await runRequest({
+      },
       execute: (signal) =>
-        getRepositoryVariables({
+        source.getRepositoryVariables({
           data: { repository },
           signal,
         }),
+      forceRefresh,
       kind: 'repository-variables',
-      onError: prefetchOnly
-        ? undefined
-        : (error) => {
-            showLoadError(
-              getScopeConfig(variablesMessages, 'repository-variables')
-                .loadLabel,
-              error,
-            )
-          },
-      onFinish: prefetchOnly ? undefined : syncEntryRefreshingState,
-      onStart: prefetchOnly ? undefined : () => setIsRefreshingEntries(true),
-      onSuccess: (nextVariables) => {
-        prefetchedRepositoryVariablesRef.current.set(repository, nextVariables)
-
-        if (!prefetchOnly) {
-          setRepositoryVariables(nextVariables)
-          setRepositoryVariablesRepository(repository)
-        }
+      onError: (error) => {
+        showLoadError(
+          getScopeConfig(variablesMessages, 'repository-variables').loadLabel,
+          error,
+        )
       },
-      requestKey: repository,
+      onFinish: syncEntryRefreshingState,
+      onStart: () => setIsRefreshingEntries(true),
+      prefetchOnly,
     })
   }
 
@@ -585,46 +515,29 @@ export function useVariablesOrchestration({
       return
     }
 
-    const cachedSecrets = prefetchedRepositorySecretsRef.current.get(repository)
-
-    if (cachedSecrets && !forceRefresh) {
-      if (!prefetchOnly) {
-        setRepositorySecrets(cachedSecrets)
+    await loadCachedResource({
+      cache: prefetchedRepositorySecretsRef.current,
+      cacheKey: repository,
+      commit: (nextSecrets) => {
+        setRepositorySecrets(nextSecrets)
         setRepositorySecretsRepository(repository)
-      }
-      return
-    }
-
-    const runRequest = prefetchOnly
-      ? prefetchRequestsRef.current.runManagedRequest
-      : runManagedRequest
-
-    await runRequest({
+      },
       execute: (signal) =>
-        getRepositorySecrets({
+        source.getRepositorySecrets({
           data: { repository },
           signal,
         }),
+      forceRefresh,
       kind: 'repository-secrets',
-      onError: prefetchOnly
-        ? undefined
-        : (error) => {
-            showLoadError(
-              getScopeConfig(variablesMessages, 'repository-secrets').loadLabel,
-              error,
-            )
-          },
-      onFinish: prefetchOnly ? undefined : syncEntryRefreshingState,
-      onStart: prefetchOnly ? undefined : () => setIsRefreshingEntries(true),
-      onSuccess: (nextSecrets) => {
-        prefetchedRepositorySecretsRef.current.set(repository, nextSecrets)
-
-        if (!prefetchOnly) {
-          setRepositorySecrets(nextSecrets)
-          setRepositorySecretsRepository(repository)
-        }
+      onError: (error) => {
+        showLoadError(
+          getScopeConfig(variablesMessages, 'repository-secrets').loadLabel,
+          error,
+        )
       },
-      requestKey: repository,
+      onFinish: syncEntryRefreshingState,
+      onStart: () => setIsRefreshingEntries(true),
+      prefetchOnly,
     })
   }
 
@@ -651,62 +564,40 @@ export function useVariablesOrchestration({
       return ''
     }
 
-    const cachedEnvironments = prefetchedEnvironmentsRef.current.get(repository)
-
-    if (cachedEnvironments && !forceRefresh) {
-      return prefetchOnly
-        ? resolveStableEnvironmentName(
-            repository,
-            cachedEnvironments,
-            preferredEnvironmentName,
-          )
-        : applyLoadedEnvironmentsToStore(
-            repository,
-            cachedEnvironments,
-            preferredEnvironmentName,
-            { syncSearch },
-          )
-    }
-
     let resolvedEnvironmentName = ''
-
-    const runRequest = prefetchOnly
-      ? prefetchRequestsRef.current.runManagedRequest
-      : runManagedRequest
-
-    await runRequest({
+    const nextEnvironments = await loadCachedResource({
+      cache: prefetchedEnvironmentsRef.current,
+      cacheKey: repository,
+      commit: (value) => {
+        resolvedEnvironmentName = applyLoadedEnvironmentsToStore(
+          repository,
+          value,
+          preferredEnvironmentName,
+          { syncSearch },
+        )
+      },
       execute: (signal) =>
-        getRepositoryEnvironments({
+        source.getRepositoryEnvironments({
           data: { repository },
           signal,
         }),
+      forceRefresh,
       kind: 'environments',
-      onError: prefetchOnly
-        ? undefined
-        : (error) => {
-            showLoadError(variablesMessages.environmentLabel, error)
-          },
-      onFinish: prefetchOnly ? undefined : syncEnvironmentRefreshingState,
-      onStart: prefetchOnly
-        ? undefined
-        : () => setIsRefreshingEnvironments(true),
-      onSuccess: (nextEnvironments) => {
-        prefetchedEnvironmentsRef.current.set(repository, nextEnvironments)
-        resolvedEnvironmentName = prefetchOnly
-          ? resolveStableEnvironmentName(
-              repository,
-              nextEnvironments,
-              preferredEnvironmentName,
-            )
-          : applyLoadedEnvironmentsToStore(
-              repository,
-              nextEnvironments,
-              preferredEnvironmentName,
-              { syncSearch },
-            )
+      onError: (error) => {
+        showLoadError(variablesMessages.environmentLabel, error)
       },
-      requestKey: repository,
+      onFinish: syncEnvironmentRefreshingState,
+      onStart: () => setIsRefreshingEnvironments(true),
+      prefetchOnly,
     })
+
+    if (prefetchOnly && nextEnvironments) {
+      return resolveStableEnvironmentName(
+        repository,
+        nextEnvironments,
+        preferredEnvironmentName,
+      )
+    }
 
     return resolvedEnvironmentName
   }
@@ -730,54 +621,32 @@ export function useVariablesOrchestration({
     }
 
     const environmentKey = `${repository}:${nextEnvironmentName}`
-    const cachedVariables =
-      prefetchedEnvironmentVariablesRef.current.get(environmentKey)
-
-    if (cachedVariables && !forceRefresh) {
-      if (!prefetchOnly) {
-        setEnvironmentVariables(cachedVariables)
+    await loadCachedResource({
+      cache: prefetchedEnvironmentVariablesRef.current,
+      cacheKey: environmentKey,
+      commit: (nextVariables) => {
+        setEnvironmentVariables(nextVariables)
         setEnvironmentVariablesKey(environmentKey)
-      }
-      return
-    }
-
-    const runRequest = prefetchOnly
-      ? prefetchRequestsRef.current.runManagedRequest
-      : runManagedRequest
-
-    await runRequest({
+      },
       execute: (signal) =>
-        getEnvironmentVariables({
+        source.getEnvironmentVariables({
           data: {
             environmentName: nextEnvironmentName,
             repository,
           },
           signal,
         }),
+      forceRefresh,
       kind: 'environment-variables',
-      onError: prefetchOnly
-        ? undefined
-        : (error) => {
-            showLoadError(
-              getScopeConfig(variablesMessages, 'environment-variables')
-                .loadLabel,
-              error,
-            )
-          },
-      onFinish: prefetchOnly ? undefined : syncEntryRefreshingState,
-      onStart: prefetchOnly ? undefined : () => setIsRefreshingEntries(true),
-      onSuccess: (nextVariables) => {
-        prefetchedEnvironmentVariablesRef.current.set(
-          environmentKey,
-          nextVariables,
+      onError: (error) => {
+        showLoadError(
+          getScopeConfig(variablesMessages, 'environment-variables').loadLabel,
+          error,
         )
-
-        if (!prefetchOnly) {
-          setEnvironmentVariables(nextVariables)
-          setEnvironmentVariablesKey(environmentKey)
-        }
       },
-      requestKey: environmentKey,
+      onFinish: syncEntryRefreshingState,
+      onStart: () => setIsRefreshingEntries(true),
+      prefetchOnly,
     })
   }
 
@@ -800,127 +669,152 @@ export function useVariablesOrchestration({
     }
 
     const environmentKey = `${repository}:${nextEnvironmentName}`
-    const cachedSecrets =
-      prefetchedEnvironmentSecretsRef.current.get(environmentKey)
-
-    if (cachedSecrets && !forceRefresh) {
-      if (!prefetchOnly) {
-        setEnvironmentSecrets(cachedSecrets)
+    await loadCachedResource({
+      cache: prefetchedEnvironmentSecretsRef.current,
+      cacheKey: environmentKey,
+      commit: (nextSecrets) => {
+        setEnvironmentSecrets(nextSecrets)
         setEnvironmentSecretsKey(environmentKey)
-      }
-      return
-    }
-
-    const runRequest = prefetchOnly
-      ? prefetchRequestsRef.current.runManagedRequest
-      : runManagedRequest
-
-    await runRequest({
+      },
       execute: (signal) =>
-        getEnvironmentSecrets({
+        source.getEnvironmentSecrets({
           data: {
             environmentName: nextEnvironmentName,
             repository,
           },
           signal,
         }),
+      forceRefresh,
       kind: 'environment-secrets',
-      onError: prefetchOnly
-        ? undefined
-        : (error) => {
-            showLoadError(
-              getScopeConfig(variablesMessages, 'environment-secrets')
-                .loadLabel,
-              error,
-            )
-          },
-      onFinish: prefetchOnly ? undefined : syncEntryRefreshingState,
-      onStart: prefetchOnly ? undefined : () => setIsRefreshingEntries(true),
-      onSuccess: (nextSecrets) => {
-        prefetchedEnvironmentSecretsRef.current.set(environmentKey, nextSecrets)
-
-        if (!prefetchOnly) {
-          setEnvironmentSecrets(nextSecrets)
-          setEnvironmentSecretsKey(environmentKey)
-        }
+      onError: (error) => {
+        showLoadError(
+          getScopeConfig(variablesMessages, 'environment-secrets').loadLabel,
+          error,
+        )
       },
-      requestKey: environmentKey,
+      onFinish: syncEntryRefreshingState,
+      onStart: () => setIsRefreshingEntries(true),
+      prefetchOnly,
     })
   }
 
-  async function prefetchScope(nextScope: SettingsScope) {
+  async function prefetchTarget(target: VariablesViewTarget) {
+    const targetEnvironment =
+      'environment' in target ? (target.environment ?? '') : ''
+
     if (
       !statusAuthenticated ||
-      !selectedRepository ||
-      nextScope === activeScope
+      !target.repository ||
+      (target.repository === selectedRepository &&
+        target.scope === activeScope &&
+        (!isEnvironmentScope(target.scope) ||
+          targetEnvironment === selectedEnvironment))
     ) {
       return
     }
 
-    if (nextScope === 'repository-variables') {
-      await loadRepositoryVariablesForRepository(selectedRepository, {
+    if (target.scope === 'repository-variables') {
+      await loadRepositoryVariablesForRepository(target.repository, {
         prefetchOnly: true,
       })
-
-      hydratePrefetchedRepositoryVariables(selectedRepository)
       return
     }
 
-    if (nextScope === 'repository-secrets') {
-      await loadRepositorySecretsForRepository(selectedRepository, {
+    if (target.scope === 'repository-secrets') {
+      await loadRepositorySecretsForRepository(target.repository, {
         prefetchOnly: true,
       })
-
-      hydratePrefetchedRepositorySecrets(selectedRepository)
       return
     }
 
     const prefetchedEnvironmentName = await loadEnvironmentsForRepository(
-      selectedRepository,
-      selectedEnvironment,
+      target.repository,
+      targetEnvironment,
       {
         prefetchOnly: true,
         syncSearch: false,
       },
     )
 
-    const hydratedEnvironmentName = hydratePrefetchedEnvironments(
-      selectedRepository,
-      selectedEnvironment,
-    )
-
-    if (!prefetchedEnvironmentName || !hydratedEnvironmentName) {
+    if (!prefetchedEnvironmentName) {
       return
     }
 
-    if (nextScope === 'environment-variables') {
+    if (target.scope === 'environment-variables') {
       await loadEnvironmentVariablesForSelection(
-        selectedRepository,
+        target.repository,
         prefetchedEnvironmentName,
         {
           prefetchOnly: true,
         },
       )
-
-      hydratePrefetchedEnvironmentVariables(
-        selectedRepository,
-        hydratedEnvironmentName,
-      )
       return
     }
 
     await loadEnvironmentSecretsForSelection(
-      selectedRepository,
+      target.repository,
       prefetchedEnvironmentName,
       {
         prefetchOnly: true,
       },
     )
+  }
 
-    hydratePrefetchedEnvironmentSecrets(
-      selectedRepository,
-      hydratedEnvironmentName,
+  async function activateCreatedEnvironment({
+    environment,
+    repository,
+    scope,
+  }: {
+    environment: string
+    repository: string
+    scope: SettingsScope
+  }) {
+    await updateVariablesSearch({ environment }, { replace: true })
+
+    if (scope === 'environment-variables') {
+      await loadEnvironmentVariablesForSelection(repository, environment)
+      return
+    }
+
+    await loadEnvironmentSecretsForSelection(repository, environment)
+  }
+
+  async function activateEnvironmentAfterDelete({
+    environments: nextEnvironments,
+    repository,
+    scope,
+  }: {
+    environments: GhEnvironmentSummary[]
+    repository: string
+    scope: SettingsScope
+  }) {
+    setEnvironmentVariables([])
+    setEnvironmentVariablesKey('')
+    setEnvironmentSecrets([])
+    setEnvironmentSecretsKey('')
+
+    const nextEnvironment = applyLoadedEnvironmentsToStore(
+      repository,
+      nextEnvironments,
+      '',
+      { syncSearch: false },
     )
+
+    await updateVariablesSearch(
+      { environment: nextEnvironment || undefined },
+      { replace: true },
+    )
+
+    if (!nextEnvironment) {
+      return
+    }
+
+    if (scope === 'environment-variables') {
+      await loadEnvironmentVariablesForSelection(repository, nextEnvironment)
+      return
+    }
+
+    await loadEnvironmentSecretsForSelection(repository, nextEnvironment)
   }
 
   async function refreshCurrentEntriesForSelection(
@@ -928,9 +822,11 @@ export function useVariablesOrchestration({
     targetEnvironmentName: string,
     {
       forceRefresh = false,
+      scope = activeScope,
       showSelectionError = true,
     }: {
       forceRefresh?: boolean
+      scope?: SettingsScope
       showSelectionError?: boolean
     } = {},
   ) {
@@ -938,12 +834,12 @@ export function useVariablesOrchestration({
       return
     }
 
-    if (activeScope === 'repository-variables') {
+    if (scope === 'repository-variables') {
       await loadRepositoryVariablesForRepository(repository, { forceRefresh })
       return
     }
 
-    if (activeScope === 'repository-secrets') {
+    if (scope === 'repository-secrets') {
       await loadRepositorySecretsForRepository(repository, { forceRefresh })
       return
     }
@@ -957,7 +853,7 @@ export function useVariablesOrchestration({
       return
     }
 
-    if (activeScope === 'environment-variables') {
+    if (scope === 'environment-variables') {
       await loadEnvironmentVariablesForSelection(
         repository,
         targetEnvironmentName,
@@ -1000,7 +896,7 @@ export function useVariablesOrchestration({
     setIsRefreshingRepositories(true)
 
     try {
-      const nextRepositories = await getManageableRepositories()
+      const nextRepositories = await source.getManageableRepositories()
       const nextRepository = nextRepositories.some(
         (repository) => repository.nameWithOwner === selectedRepository,
       )
@@ -1011,17 +907,28 @@ export function useVariablesOrchestration({
 
       if (nextRepository !== selectedRepository) {
         await applyRepositoryChange(nextRepository)
-        return
       }
 
-      let nextEnvironmentName = selectedEnvironment
+      const preferredEnvironmentName =
+        nextRepository === selectedRepository ? selectedEnvironment : ''
+      let nextEnvironmentName = preferredEnvironmentName
 
       if (isEnvironmentScope(activeScope) && nextRepository) {
         nextEnvironmentName = await loadEnvironmentsForRepository(
           nextRepository,
-          selectedEnvironment,
-          { forceRefresh },
+          preferredEnvironmentName,
+          { forceRefresh, syncSearch: nextRepository === selectedRepository },
         )
+
+        if (
+          nextRepository !== selectedRepository &&
+          nextEnvironmentName !== preferredEnvironmentName
+        ) {
+          await updateVariablesSearch(
+            { environment: nextEnvironmentName || undefined },
+            { replace: true },
+          )
+        }
       }
 
       await refreshCurrentEntriesForSelection(
@@ -1029,6 +936,7 @@ export function useVariablesOrchestration({
         nextEnvironmentName,
         {
           forceRefresh,
+          scope: activeScope,
           showSelectionError: false,
         },
       )
@@ -1044,8 +952,6 @@ export function useVariablesOrchestration({
       pageRefreshInFlightRef.current = false
     }
   }
-
-  refreshPageDataRef.current = refreshPageData
 
   async function loadGlobalSearchForRepository(repository: string) {
     if (!repository) {
@@ -1065,7 +971,7 @@ export function useVariablesOrchestration({
           selectedRepository: repository,
         })
           ? Promise.resolve(repositoryVariables)
-          : getRepositoryVariables({ data: { repository }, signal })
+          : source.getRepositoryVariables({ data: { repository }, signal })
         const repositorySecretsPromise = hasLoadedEntriesForScope({
           activeScope: 'repository-secrets',
           environmentSecretsKey,
@@ -1076,11 +982,11 @@ export function useVariablesOrchestration({
           selectedRepository: repository,
         })
           ? Promise.resolve(repositorySecrets)
-          : getRepositorySecrets({ data: { repository }, signal })
+          : source.getRepositorySecrets({ data: { repository }, signal })
         const environmentsPromise =
           environmentsRepository === repository
             ? Promise.resolve(environments)
-            : getRepositoryEnvironments({ data: { repository }, signal })
+            : source.getRepositoryEnvironments({ data: { repository }, signal })
 
         const [
           nextRepositoryVariables,
@@ -1104,7 +1010,7 @@ export function useVariablesOrchestration({
               selectedRepository: repository,
             })
               ? environmentVariables
-              : await getEnvironmentVariables({
+              : await source.getEnvironmentVariables({
                   data: {
                     environmentName: environment.name,
                     repository,
@@ -1121,7 +1027,7 @@ export function useVariablesOrchestration({
               selectedRepository: repository,
             })
               ? environmentSecrets
-              : await getEnvironmentSecrets({
+              : await source.getEnvironmentSecrets({
                   data: {
                     environmentName: environment.name,
                     repository,
@@ -1258,33 +1164,6 @@ export function useVariablesOrchestration({
     )
   }
 
-  async function syncViewToEntryEditorContext(context: EntryEditorContext) {
-    if (context.repository !== selectedRepository) {
-      await applyRepositoryChange(context.repository)
-    }
-
-    if (context.scope !== activeScope) {
-      await applyScopeChange(context.scope)
-    } else {
-      await updateVariablesSearch(
-        {
-          query: undefined,
-        },
-        {
-          replace: true,
-        },
-      )
-    }
-
-    if (
-      isEnvironmentScope(context.scope) &&
-      context.environmentName &&
-      selectedEnvironment !== context.environmentName
-    ) {
-      await applyEnvironmentChange(context.environmentName)
-    }
-  }
-
   useEffect(() => {
     if (
       !statusAuthenticated ||
@@ -1382,22 +1261,379 @@ export function useVariablesOrchestration({
   ])
 
   return {
-    abortAllManagedRequests,
+    activateCreatedEnvironment,
+    activateEnvironmentAfterDelete,
     applyEnvironmentChange,
     applyRepositoryChange,
     applyScopeChange,
-    handleEnvironmentChange: applyEnvironmentChange,
-    handleRepositoryChange: applyRepositoryChange,
-    handleScopePrefetch: prefetchScope,
-    handleScopeChange: applyScopeChange,
-    loadEnvironmentSecretsForSelection,
-    loadEnvironmentVariablesForSelection,
     loadGlobalSearchForRepository,
+    prefetchTarget,
     refreshCurrentEntries,
     refreshPageData,
-    requestCloseEntryEditor,
-    requestCloseEnvironmentCreate,
     resetGlobalSearchData,
-    syncViewToEntryEditorContext,
   }
+}
+
+export type VariablesViewTarget =
+  | {
+      repository: string
+      scope: 'repository-variables' | 'repository-secrets'
+    }
+  | {
+      environment?: string
+      repository: string
+      scope: 'environment-variables' | 'environment-secrets'
+    }
+
+export type VariablesReadState = {
+  activity: {
+    isRefreshingEntries: boolean
+    isRefreshingEnvironments: boolean
+    isRefreshingRepositories: boolean
+  }
+  entries: SettingsEntry[]
+  environments: GhEnvironmentSummary[]
+  globalSearch: {
+    error: string | null
+    isLoading: boolean
+    repository: string
+    results: GlobalSearchLoadResult['results']
+  }
+  hasLoadedEntries: boolean
+  hasLoadedEnvironments: boolean
+  repositories: GhRepositorySummary[]
+  target: {
+    environment: string
+    repository: string
+    scope: SettingsScope
+  }
+}
+
+export type VariablesReadModel = {
+  refresh: () => Promise<void>
+  search: (repository: string | null) => Promise<void>
+  show: (
+    target: VariablesViewTarget,
+    options?: { mode?: 'activate' | 'prefetch' },
+  ) => Promise<void>
+  state: VariablesReadState
+}
+
+type VariablesReadModelOperationsImplementation = Pick<
+  ReturnType<typeof useVariablesReadModelImplementation>,
+  | 'applyEnvironmentChange'
+  | 'applyRepositoryChange'
+  | 'applyScopeChange'
+  | 'loadGlobalSearchForRepository'
+  | 'prefetchTarget'
+  | 'refreshPageData'
+  | 'resetGlobalSearchData'
+>
+
+function createVariablesReadModelOperations({
+  activeScope,
+  implementation,
+  selectedEnvironment,
+  selectedRepository,
+}: {
+  activeScope: SettingsScope
+  implementation: VariablesReadModelOperationsImplementation
+  selectedEnvironment: string
+  selectedRepository: string
+}): Pick<VariablesReadModel, 'refresh' | 'search' | 'show'> {
+  return {
+    refresh: () => implementation.refreshPageData({ forceRefresh: true }),
+    search: async (repository) => {
+      if (repository === null) {
+        implementation.resetGlobalSearchData()
+        return
+      }
+
+      await implementation.loadGlobalSearchForRepository(repository)
+    },
+    show: async (target, { mode = 'activate' } = {}) => {
+      if (mode === 'prefetch') {
+        await implementation.prefetchTarget(target)
+        return
+      }
+
+      if (target.repository !== selectedRepository) {
+        await implementation.applyRepositoryChange(target.repository)
+      }
+
+      if (target.scope !== activeScope) {
+        await implementation.applyScopeChange(target.scope)
+      }
+
+      const targetEnvironment =
+        'environment' in target ? (target.environment ?? '') : ''
+
+      if (
+        isEnvironmentScope(target.scope) &&
+        targetEnvironment !== selectedEnvironment
+      ) {
+        await implementation.applyEnvironmentChange(targetEnvironment)
+      }
+    },
+  }
+}
+
+export type VariablesReadModelReconcile = {
+  activateCreatedEnvironment: (input: {
+    environment: string
+    repository: string
+    scope: SettingsScope
+  }) => Promise<void>
+  activateEnvironmentAfterDelete: (input: {
+    environments: GhEnvironmentSummary[]
+    repository: string
+    scope: SettingsScope
+  }) => Promise<void>
+  clearGlobalSearch: () => void
+  refreshEntries: (scope: SettingsScope) => Promise<void>
+}
+
+const VariablesReadModelContext = createContext<VariablesReadModel | null>(null)
+const VariablesReadModelInternalContext =
+  createContext<VariablesReadModelReconcile | null>(null)
+
+export function VariablesReadModelProvider({
+  allowSnapshotRestore,
+  authIdentity,
+  bootstrap,
+  children,
+  messages,
+  navigate,
+  search,
+  source,
+}: {
+  allowSnapshotRestore: boolean
+  authIdentity: string
+  bootstrap: VariablesReadBootstrap
+  children: ReactNode
+  messages: VariablesMessages
+  navigate: NavigateVariablesSearch
+  search: VariablesSearch
+  source: VariablesReadSource
+}) {
+  const dataSnapshotKey = getVariablesPageDataSnapshotKey(authIdentity, search)
+  const initialState = useMemo(
+    () =>
+      createVariablesStoreInitialState({
+        initialDataSnapshot: readVariablesPageDataSnapshot({
+          allowSnapshotRestore,
+          dataSnapshotKey,
+        }),
+        loaderData: bootstrap,
+      }),
+    [allowSnapshotRestore, bootstrap, dataSnapshotKey],
+  )
+
+  return (
+    <VariablesStoreProvider initialState={initialState}>
+      <VariablesReadModelRuntimeProvider
+        allowSnapshotRestore={allowSnapshotRestore}
+        authIdentity={authIdentity}
+        bootstrap={bootstrap}
+        dataSnapshotKey={dataSnapshotKey}
+        messages={messages}
+        navigate={navigate}
+        search={search}
+        source={source}
+      >
+        {children}
+      </VariablesReadModelRuntimeProvider>
+    </VariablesStoreProvider>
+  )
+}
+
+function VariablesReadModelRuntimeProvider({
+  allowSnapshotRestore,
+  authIdentity,
+  bootstrap,
+  children,
+  dataSnapshotKey,
+  messages,
+  navigate,
+  search,
+  source,
+}: {
+  allowSnapshotRestore: boolean
+  authIdentity: string
+  bootstrap: VariablesReadBootstrap
+  children: ReactNode
+  dataSnapshotKey: string
+  messages: VariablesMessages
+  navigate: NavigateVariablesSearch
+  search: VariablesSearch
+  source: VariablesReadSource
+}) {
+  const { resourceState, uiState } = useVariablesRouteStore()
+  const activeScope = search.scope ?? 'repository-variables'
+  const selectedRepository = useMemo(
+    () =>
+      resolveSelectedRepository({
+        initialRepository: bootstrap.initialRepository,
+        repositories: resourceState.repositories,
+        searchRepository: search.repository,
+      }),
+    [
+      bootstrap.initialRepository,
+      resourceState.repositories,
+      search.repository,
+    ],
+  )
+  const selectedEnvironment = useMemo(
+    () =>
+      resolveSelectedEnvironment({
+        activeScope,
+        environments: resourceState.environments,
+        environmentsRepository: resourceState.environmentsRepository,
+        searchEnvironment: search.environment,
+        selectedRepository,
+      }),
+    [
+      activeScope,
+      resourceState.environments,
+      resourceState.environmentsRepository,
+      search.environment,
+      selectedRepository,
+    ],
+  )
+
+  const updateVariablesSearch: UpdateVariablesSearch = async (
+    nextValues,
+    { replace = false } = {},
+  ) => {
+    await navigate({
+      replace,
+      resetScroll: false,
+      search: (previous) => mergeVariablesSearchUpdate(previous, nextValues),
+    })
+  }
+
+  const implementation = useVariablesReadModelImplementation({
+    context: {
+      activeScope,
+      allowSnapshotRestore,
+      authIdentity,
+      searchEnvironment: search.environment,
+      selectedEnvironment,
+      selectedRepository,
+      statusAuthenticated: bootstrap.status.authenticated,
+      trimmedGlobalSearchQuery: uiState.globalSearchQuery.trim(),
+      variablesMessages: messages,
+      source,
+    },
+    navigation: { navigate, updateVariablesSearch },
+  })
+
+  const entries = getCurrentEntriesForScope({
+    activeScope,
+    environmentSecrets: resourceState.environmentSecrets,
+    environmentVariables: resourceState.environmentVariables,
+    repositorySecrets: resourceState.repositorySecrets,
+    repositoryVariables: resourceState.repositoryVariables,
+  })
+  const hasLoadedEntries = hasLoadedEntriesForScope({
+    activeScope,
+    environmentSecretsKey: resourceState.environmentSecretsKey,
+    environmentVariablesKey: resourceState.environmentVariablesKey,
+    repositorySecretsRepository: resourceState.repositorySecretsRepository,
+    repositoryVariablesRepository: resourceState.repositoryVariablesRepository,
+    selectedEnvironment,
+    selectedRepository,
+  })
+
+  useEffect(() => {
+    writeVariablesPageDataSnapshot({
+      dataSnapshotKey,
+      initialRepository: selectedRepository || bootstrap.initialRepository,
+      loaderData: resourceState,
+    })
+  }, [
+    bootstrap.initialRepository,
+    dataSnapshotKey,
+    resourceState,
+    selectedRepository,
+  ])
+
+  const model: VariablesReadModel = {
+    ...createVariablesReadModelOperations({
+      activeScope,
+      implementation,
+      selectedEnvironment,
+      selectedRepository,
+    }),
+    state: {
+      activity: {
+        isRefreshingEntries: uiState.isRefreshingEntries,
+        isRefreshingEnvironments: uiState.isRefreshingEnvironments,
+        isRefreshingRepositories: uiState.isRefreshingRepositories,
+      },
+      entries,
+      environments: resourceState.environments,
+      globalSearch: {
+        error: uiState.globalSearchError,
+        isLoading: uiState.isGlobalSearchLoading,
+        repository: uiState.globalSearchRepository,
+        results: uiState.globalSearchResults,
+      },
+      hasLoadedEntries,
+      hasLoadedEnvironments:
+        resourceState.environmentsRepository === selectedRepository,
+      repositories: resourceState.repositories,
+      target: {
+        environment: selectedEnvironment,
+        repository: selectedRepository,
+        scope: activeScope,
+      },
+    },
+  }
+  const reconcile: VariablesReadModelReconcile = {
+    activateCreatedEnvironment: implementation.activateCreatedEnvironment,
+    activateEnvironmentAfterDelete:
+      implementation.activateEnvironmentAfterDelete,
+    clearGlobalSearch: implementation.resetGlobalSearchData,
+    refreshEntries: async (scope) => {
+      if (isEnvironmentScope(scope)) {
+        await implementation.refreshPageData({ forceRefresh: true })
+        return
+      }
+
+      await implementation.refreshCurrentEntries({ forceRefresh: true })
+    },
+  }
+
+  return (
+    <VariablesReadModelInternalContext.Provider value={reconcile}>
+      <VariablesReadModelContext.Provider value={model}>
+        {children}
+      </VariablesReadModelContext.Provider>
+    </VariablesReadModelInternalContext.Provider>
+  )
+}
+
+export function useVariablesReadModel() {
+  const model = useContext(VariablesReadModelContext)
+
+  if (model === null) {
+    throw new Error(
+      'useVariablesReadModel must be used within VariablesReadModelProvider.',
+    )
+  }
+
+  return model
+}
+
+export function useVariablesReadModelInternal() {
+  const model = useContext(VariablesReadModelInternalContext)
+
+  if (model === null) {
+    throw new Error(
+      'useVariablesReadModelInternal must be used within VariablesReadModelProvider.',
+    )
+  }
+
+  return model
 }

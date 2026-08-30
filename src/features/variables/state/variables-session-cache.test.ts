@@ -104,6 +104,23 @@ describe('variables-session-cache', () => {
     })
   })
 
+  it('does not restore a snapshot from another account key', () => {
+    const loaderData = createLoaderData()
+
+    writeVariablesPageDataSnapshot({
+      dataSnapshotKey: 'github.com:account-a:repository-variables',
+      initialRepository: 'cheng/account-a',
+      loaderData,
+    })
+
+    expect(
+      readVariablesPageDataSnapshot({
+        allowSnapshotRestore: true,
+        dataSnapshotKey: 'github.com:account-b:repository-variables',
+      }),
+    ).toBeNull()
+  })
+
   it('reuses the same prefetch cache for the same auth identity', () => {
     const cache = getVariablesPagePrefetchCache({
       allowSnapshotRestore: true,
@@ -125,6 +142,27 @@ describe('variables-session-cache', () => {
         authIdentity: 'github.com:cheng:success',
       }).repositoryVariablesByRepository.get('cheng/foo'),
     ).toHaveLength(1)
+  })
+
+  it('partitions prefetch data by auth identity', () => {
+    getVariablesPagePrefetchCache({
+      allowSnapshotRestore: true,
+      authIdentity: 'github.com:account-a:success',
+    }).repositoryVariablesByRepository.set('cheng/shared', [
+      {
+        createdAt: '2026-04-19T00:00:00Z',
+        name: 'ACCOUNT_A_ONLY',
+        updatedAt: '2026-04-20T00:00:00Z',
+        value: 'private',
+      },
+    ])
+
+    expect(
+      getVariablesPagePrefetchCache({
+        allowSnapshotRestore: true,
+        authIdentity: 'github.com:account-b:success',
+      }).repositoryVariablesByRepository.get('cheng/shared'),
+    ).toBeUndefined()
   })
 
   it('resets the prefetch cache when snapshot restore is disabled', () => {
