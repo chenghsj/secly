@@ -13,6 +13,7 @@ const ONE_TIME_CODE_PATTERN = /one-time code(?:\s*\(|:)\s*([A-Z0-9-]{6,})\)?/i
 const OPEN_BROWSER_URL_PATTERN =
   /(?:Open this URL to continue in your web browser:|Press Enter to open)\s*(https?:\/\/\S+)/i
 const MANUAL_WEB_LOGIN_TIMEOUT_MS = 10_000
+const RECENT_AUTH_STATUS_TTL_MS = 5_000
 
 const currentFile = fileURLToPath(import.meta.url)
 const repoRoot = resolve(dirname(currentFile), '../..')
@@ -151,7 +152,13 @@ type PendingManualWebLogin = {
   verificationUrl: string
 }
 
+type RecentAuthCheck = {
+  expiresAt: number
+  status: Promise<GhAuthStatus>
+}
+
 let pendingManualWebLogin: PendingManualWebLogin | null = null
+let recentAuthCheck: RecentAuthCheck | null = null
 
 function defaultExecRunner(file: string, args: string[]) {
   return execFileAsync(file, args)
@@ -522,8 +529,8 @@ export function buildLocalCliLoginCommand(
   return buildTerminalCommand(repoRootPath, options)
 }
 
-export async function getGhAuthStatus(
-  execRunner: ExecRunner = defaultExecRunner,
+async function checkGhAuthStatus(
+  execRunner: ExecRunner,
 ): Promise<GhAuthStatus> {
   try {
     const { stdout } = await execRunner('gh', [...GH_AUTH_STATUS_ARGS])
@@ -538,6 +545,57 @@ export async function getGhAuthStatus(
     }
 
     throw error
+  }
+}
+
+/**
+ * Always asks GitHub CLI. Use this for writes, login, and account changes.
+ */
+export function getGhAuthStatus(
+  execRunner: ExecRunner = defaultExecRunner,
+): Promise<GhAuthStatus> {
+  const check: RecentAuthCheck = {
+    expiresAt: Date.now() + RECENT_AUTH_STATUS_TTL_MS,
+    status: checkGhAuthStatus(execRunner),
+  }
+  const forget = () => {
+    if (recentAuthCheck === check) {
+      recentAuthCheck = null
+    }
+  }
+
+  recentAuthCheck = check
+  check.status.then((status) => {
+    // Signed-out results are never reused, so a finished login shows up at once.
+    if (status.authenticated) {
+      check.expiresAt = Date.now() + RECENT_AUTH_STATUS_TTL_MS
+    } else {
+      forget()
+    }
+  }, forget)
+
+  return check.status
+}
+
+/**
+ * Reuses a signed-in status from the last few seconds. Use this for reads only.
+ * The check is shared, so do not pass a runner bound to one request's signal.
+ */
+export function getRecentGhAuthStatus(
+  execRunner?: ExecRunner,
+): Promise<GhAuthStatus> {
+  if (recentAuthCheck && Date.now() < recentAuthCheck.expiresAt) {
+    return recentAuthCheck.status
+  }
+
+  return getGhAuthStatus(execRunner)
+}
+
+async function runGhAuthMutation(execRunner: ExecRunner, args: string[]) {
+  try {
+    await execRunner('gh', args)
+  } finally {
+    recentAuthCheck = null
   }
 }
 
@@ -590,7 +648,11 @@ export async function switchGhAuthAccount(
     }
   }
 
-  await execRunner('gh', [...GH_AUTH_SWITCH_ARGS, '--user', normalizedLogin])
+  await runGhAuthMutation(execRunner, [
+    ...GH_AUTH_SWITCH_ARGS,
+    '--user',
+    normalizedLogin,
+  ])
 
   const nextStatus = await getGhAuthStatus(execRunner)
 
@@ -647,7 +709,11 @@ export async function logoutGhAuthAccount(
     )
   }
 
-  await execRunner('gh', [...GH_AUTH_LOGOUT_ARGS, '--user', normalizedLogin])
+  await runGhAuthMutation(execRunner, [
+    ...GH_AUTH_LOGOUT_ARGS,
+    '--user',
+    normalizedLogin,
+  ])
 
   const nextStatus = await getGhAuthStatus(execRunner)
 
@@ -704,7 +770,11 @@ export async function logoutAllGhAuthAccounts(options?: {
   }
 
   for (const nextLogin of githubAccountLogins) {
-    await execRunner('gh', [...GH_AUTH_LOGOUT_ARGS, '--user', nextLogin])
+    await runGhAuthMutation(execRunner, [
+      ...GH_AUTH_LOGOUT_ARGS,
+      '--user',
+      nextLogin,
+    ])
   }
 
   const nextStatus = await getGhAuthStatus(execRunner)

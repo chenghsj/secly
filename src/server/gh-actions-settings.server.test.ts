@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CLI_LOGIN_COMMAND } from '../lib/product'
 import {
   createRepositoryEnvironment,
@@ -12,6 +12,7 @@ import {
   upsertRepositorySecret,
 } from './gh-actions-settings.server'
 import type { GhAuthStatus } from './gh-auth.server'
+import type * as GhActionsSettingsServer from './gh-actions-settings.server'
 
 vi.mock('#/server/db/client', () => ({
   db: {
@@ -96,6 +97,88 @@ describe('listRepositorySecrets', () => {
       expect.any(Array),
       expect.objectContaining({ signal }),
     )
+  })
+})
+
+describe('auth checks', () => {
+  let settings: typeof GhActionsSettingsServer
+
+  function createGhRunner() {
+    return vi.fn(
+      async (
+        _file: string,
+        args: string[],
+        options?: { signal?: AbortSignal },
+      ) => {
+        // Let a caller abort while the command is still running, as gh would.
+        await Promise.resolve()
+
+        if (options?.signal?.aborted) {
+          throw Object.assign(new Error('The operation was aborted'), {
+            code: 'ABORT_ERR',
+          })
+        }
+
+        return {
+          stderr: '',
+          stdout: JSON.stringify(
+            args[0] === 'auth'
+              ? {
+                  hosts: {
+                    'github.com': [
+                      {
+                        active: true,
+                        host: 'github.com',
+                        login: 'chenghsj',
+                        state: 'success',
+                      },
+                    ],
+                  },
+                }
+              : [{ name: 'API_KEY', updatedAt: '2026-04-19T12:00:00Z' }],
+          ),
+        }
+      },
+    )
+  }
+
+  function countAuthChecks(execRunner: ReturnType<typeof createGhRunner>) {
+    return execRunner.mock.calls.filter(([, args]) => args[0] === 'auth').length
+  }
+
+  beforeEach(async () => {
+    vi.resetModules()
+    settings = await import('./gh-actions-settings.server')
+  })
+
+  it('reuses the recent auth status for reads but not for writes', async () => {
+    const execRunner = createGhRunner()
+
+    await settings.listRepositorySecrets('cheng/foo', { execRunner })
+    await settings.listEnvironmentSecrets('cheng/foo', 'prod', { execRunner })
+    expect(countAuthChecks(execRunner)).toBe(1)
+
+    await settings.deleteRepositorySecret('cheng/foo', 'API_KEY', {
+      execRunner,
+    })
+    expect(countAuthChecks(execRunner)).toBe(2)
+  })
+
+  it('keeps a shared auth check alive when one of its reads is aborted', async () => {
+    const execRunner = createGhRunner()
+    const controller = new AbortController()
+    const abortedRead = settings.listRepositorySecrets('cheng/foo', {
+      execRunner,
+      signal: controller.signal,
+    })
+    const activeRead = settings.listRepositorySecrets('cheng/foo', {
+      execRunner,
+    })
+    controller.abort()
+
+    await expect(abortedRead).resolves.toEqual([])
+    await expect(activeRead).resolves.toHaveLength(1)
+    expect(countAuthChecks(execRunner)).toBe(1)
   })
 })
 

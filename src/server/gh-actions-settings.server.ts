@@ -3,7 +3,11 @@ import { promisify } from 'node:util'
 import { z } from 'zod'
 import { CLI_LOGIN_COMMAND } from '../lib/product'
 import type { GhAuthStatus } from './gh-auth.server'
-import { GH_CLI_INSTALL_URL, getGhAuthStatus } from './gh-auth.server'
+import {
+  GH_CLI_INSTALL_URL,
+  getGhAuthStatus,
+  getRecentGhAuthStatus,
+} from './gh-auth.server'
 import {
   getCurrentRequestSignal,
   resolveAbortedReadRequestFallback,
@@ -500,7 +504,8 @@ export async function listRepositorySecrets(
     signal,
   )
   try {
-    const status = options?.status ?? (await getGhAuthStatus(execRunner))
+    const status =
+      options?.status ?? (await getRecentGhAuthStatus(options?.execRunner))
 
     assertGhReady(status)
     parseRepository(repository)
@@ -582,7 +587,8 @@ export async function listRepositoryEnvironments(
     signal,
   )
   try {
-    const status = options?.status ?? (await getGhAuthStatus(execRunner))
+    const status =
+      options?.status ?? (await getRecentGhAuthStatus(options?.execRunner))
 
     assertGhReady(status)
     parseRepository(repository)
@@ -732,7 +738,8 @@ export async function listEnvironmentVariables(
     signal,
   )
   try {
-    const status = options?.status ?? (await getGhAuthStatus(execRunner))
+    const status =
+      options?.status ?? (await getRecentGhAuthStatus(options?.execRunner))
 
     assertGhReady(status)
     parseRepository(repository)
@@ -848,7 +855,8 @@ export async function listEnvironmentSecrets(
     signal,
   )
   try {
-    const status = options?.status ?? (await getGhAuthStatus(execRunner))
+    const status =
+      options?.status ?? (await getRecentGhAuthStatus(options?.execRunner))
 
     assertGhReady(status)
     parseRepository(repository)
