@@ -21,20 +21,12 @@ const contract = loadReleaseContract({
   githubRepository,
   releaseTag,
   repoRoot,
-  tapRepository: process.env.HOMEBREW_TAP_REPOSITORY,
 })
 
 const outputs = {
   package_version: contract.version,
   release_tag: contract.releaseTag,
-  artifact_base_name: contract.artifact.baseName,
-  tarball_path: contract.paths.tarballPath,
-  checksum_path: contract.paths.checksumPath,
-  tap_repository: contract.github.tapRepository,
-  tap_scaffold_path: contract.paths.tapScaffoldPath,
-  native_module_path: contract.paths.nativeModulePath,
-  target_arch: contract.targetArch,
-  node_major: contract.nodeMajor,
+  github_repository: contract.github.repository,
 }
 
 for (const [key, value] of Object.entries(outputs)) {

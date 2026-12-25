@@ -56,8 +56,8 @@ type PortInspector = (host: string, port: number) => Promise<PortStatus>
 
 type UiRuntimePaths = {
   clientRoot: string
+  packageMarker: string
   serverEntry: string
-  standaloneMarker: string
   sourceEntries: string[]
 }
 
@@ -66,6 +66,7 @@ export type UiLaunchOptions = {
   host?: string
   noOpen?: boolean
   openBrowserRunner?: OpenBrowserRunner
+  packageMode?: boolean
   platform?: NodeJS.Platform
   port?: number
   repoRoot: string
@@ -97,8 +98,8 @@ function normalizeBrowserHost(host: string) {
 function getUiRuntimePaths(repoRoot: string): UiRuntimePaths {
   return {
     clientRoot: resolve(repoRoot, 'dist/client'),
+    packageMarker: resolve(repoRoot, 'dist/.secly-git-package'),
     serverEntry: resolve(repoRoot, 'dist/server/server.js'),
-    standaloneMarker: resolve(repoRoot, '.secly-standalone'),
     sourceEntries: [
       resolve(repoRoot, 'src'),
       resolve(repoRoot, 'public'),
@@ -300,13 +301,16 @@ async function runNpmScript(
 
 async function ensureUiBuild(options: {
   forceBuild?: boolean
+  packageMode?: boolean
   platform?: NodeJS.Platform
   repoRoot: string
   spawnRunner?: SpawnRunner
 }) {
   const buildStatus = options.forceBuild
     ? 'stale'
-    : getUiBuildStatus(options.repoRoot)
+    : getUiBuildStatus(options.repoRoot, {
+        packageMode: options.packageMode,
+      })
 
   if (buildStatus === 'ready') {
     return
@@ -499,7 +503,10 @@ export function buildUiUrl(host = DEFAULT_UI_HOST, port = DEFAULT_UI_PORT) {
   return `http://${normalizeBrowserHost(host)}:${port}`
 }
 
-export function getUiBuildStatus(repoRoot: string): UiBuildStatus {
+export function getUiBuildStatus(
+  repoRoot: string,
+  options?: { packageMode?: boolean },
+): UiBuildStatus {
   const runtimePaths = getUiRuntimePaths(repoRoot)
 
   if (
@@ -509,7 +516,7 @@ export function getUiBuildStatus(repoRoot: string): UiBuildStatus {
     return 'missing'
   }
 
-  if (existsSync(runtimePaths.standaloneMarker)) {
+  if (options?.packageMode && existsSync(runtimePaths.packageMarker)) {
     return 'ready'
   }
 
@@ -612,6 +619,7 @@ export async function launchUi(
 ): Promise<UiLaunchResult> {
   await ensureUiBuild({
     forceBuild: options.forceBuild,
+    packageMode: options.packageMode,
     platform: options.platform,
     repoRoot: options.repoRoot,
     spawnRunner: options.spawnRunner,

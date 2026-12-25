@@ -46,6 +46,10 @@ type InstallState = {
 const currentFile = fileURLToPath(import.meta.url)
 const repoRoot = resolve(dirname(currentFile), '../..')
 const launcherPath = resolve(repoRoot, `bin/${CLI_NAME}.mjs`)
+const gitPackageMarkerPath = resolve(repoRoot, 'dist/.secly-git-package')
+const packagedEntrypointPath = resolve(repoRoot, 'dist/runtime/run-cli.mjs')
+const usesGitPackage =
+  currentFile === packagedEntrypointPath && existsSync(gitPackageMarkerPath)
 
 function getCliVersion() {
   try {
@@ -165,7 +169,10 @@ function ensureDatabasePlaceholder(paths: AppPaths) {
 function ensureLocalRuntimeState() {
   const paths = ensureAppDirectories()
   ensureDatabasePlaceholder(paths)
-  writeInstallState(paths, existsSync(paths.cliLink) ? paths.cliLink : null)
+
+  if (!usesGitPackage) {
+    writeInstallState(paths, existsSync(paths.cliLink) ? paths.cliLink : null)
+  }
 
   return paths
 }
@@ -298,32 +305,34 @@ program
   .version(getCliVersion())
   .showHelpAfterError()
 
-program
-  .command('install')
-  .description(
-    `Create ${APP_NAME} local state and optionally link the CLI shim.`,
-  )
-  .option(
-    '--force',
-    'Replace an existing shim if it does not point at this repository.',
-  )
-  .option('--no-link', `Skip creating ${CLI_LINK_DISPLAY}.`)
-  .action((options: { force?: boolean; link?: boolean }) => {
-    const paths = ensureAppDirectories()
-    ensureDatabasePlaceholder(paths)
+if (!usesGitPackage) {
+  program
+    .command('install')
+    .description(
+      `Create ${APP_NAME} local state and optionally link the CLI shim.`,
+    )
+    .option(
+      '--force',
+      'Replace an existing shim if it does not point at this repository.',
+    )
+    .option('--no-link', `Skip creating ${CLI_LINK_DISPLAY}.`)
+    .action((options: { force?: boolean; link?: boolean }) => {
+      const paths = ensureAppDirectories()
+      ensureDatabasePlaceholder(paths)
 
-    let linkResult = 'skipped'
+      let linkResult = 'skipped'
 
-    if (options.link !== false) {
-      linkResult = ensureLocalLink(paths, options.force)
-    }
+      if (options.link !== false) {
+        linkResult = ensureLocalLink(paths, options.force)
+      }
 
-    writeInstallState(paths, options.link === false ? null : paths.cliLink)
+      writeInstallState(paths, options.link === false ? null : paths.cliLink)
 
-    console.log(`${APP_NAME} local state is ready.`)
-    console.log(`CLI link: ${linkResult}`)
-    printPaths(paths)
-  })
+      console.log(`${APP_NAME} local state is ready.`)
+      console.log(`CLI link: ${linkResult}`)
+      printPaths(paths)
+    })
+}
 
 program
   .command('uninstall')
@@ -335,7 +344,8 @@ program
   .action(async (options: { force?: boolean; dryRun?: boolean }) => {
     const paths = getAppPaths()
     const installState = readInstallState(paths)
-    const shouldRemoveLink = canRemoveCliLink(paths.cliLink, installState)
+    const shouldRemoveLink =
+      !usesGitPackage && canRemoveCliLink(paths.cliLink, installState)
     const actions = [
       `${existsSync(paths.root) ? 'remove' : 'keep'} ${paths.root}`,
       `${shouldRemoveLink ? 'remove' : 'keep'} ${paths.cliLink}`,
@@ -366,7 +376,11 @@ program
     }
 
     console.log(`${APP_NAME} local state removed.`)
-    console.log(`Repository left untouched at ${repoRoot}`)
+    console.log(
+      usesGitPackage
+        ? 'npx package cache left untouched.'
+        : `Repository left untouched at ${repoRoot}`,
+    )
   })
 
 program
@@ -378,17 +392,22 @@ program
 
     console.log(`Product:       ${APP_NAME}`)
     console.log(
+      `Run mode:      ${usesGitPackage ? 'GitHub package' : 'source checkout'}`,
+    )
+    console.log(
       `App data root: ${existsSync(paths.root) ? 'present' : 'missing'}`,
     )
     console.log(
       `Database:      ${hasDatabaseFile(paths) ? 'present' : 'missing'}`,
     )
-    console.log(`CLI shim:      ${hasCliLink(paths) ? 'present' : 'missing'}`)
-    console.log(`Install state: ${installState ? 'present' : 'missing'}`)
+    if (!usesGitPackage) {
+      console.log(`CLI shim:      ${hasCliLink(paths) ? 'present' : 'missing'}`)
+      console.log(`Install state: ${installState ? 'present' : 'missing'}`)
 
-    if (installState) {
-      console.log(`Installed at:  ${installState.installedAt}`)
-      console.log(`Launcher path: ${installState.launcherPath}`)
+      if (installState) {
+        console.log(`Installed at:  ${installState.installedAt}`)
+        console.log(`Launcher path: ${installState.launcherPath}`)
+      }
     }
 
     await printGhCliStatus()
@@ -457,7 +476,7 @@ program
   .action(
     async (options: {
       host?: string
-      noOpen?: boolean
+      open?: boolean
       port?: string
       rebuild?: boolean
     }) => {
@@ -470,13 +489,20 @@ program
         throw new Error('Port must be a positive integer.')
       }
 
+      if (usesGitPackage && options.rebuild) {
+        throw new Error(
+          'The GitHub package already includes the production UI. --rebuild is only available from a source checkout.',
+        )
+      }
+
       console.log(`Starting ${APP_NAME} UI...`)
       ensureLocalRuntimeState()
 
       const launch = await launchUi({
         forceBuild: options.rebuild,
         host: options.host,
-        noOpen: options.noOpen,
+        noOpen: options.open === false,
+        packageMode: usesGitPackage,
         port: requestedPort,
         repoRoot,
       })
