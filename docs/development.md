@@ -34,7 +34,6 @@ npm run cli -- --help
 ```text
 secly/
 ├── bin/                     # CLI launcher and runtime guard
-├── drizzle/                 # Generated migrations
 ├── scripts/                 # Git package, release, and local setup helpers
 ├── src/
 │   ├── cli/                 # CLI command surface
@@ -158,8 +157,8 @@ not delete a source checkout or npx cache.
 
 ## Database
 
-The SQLite schema, client, lock utilities, and migrations live under
-`src/server/db`, `drizzle.config.ts`, and `drizzle/`.
+The SQLite schema, client, and lock utilities live under `src/server/db`, and
+`drizzle.config.ts` configures the Drizzle tools. Secly has no migrations.
 
 Opening the database creates any missing tables through
 `src/server/db/ensure-tables.ts`. It never alters existing tables, so update it
