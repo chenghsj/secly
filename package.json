@@ -1,7 +1,7 @@
 {
   "name": "secly",
   "private": true,
-  "version": "0.1.7",
+  "version": "0.2.0",
   "description": "Local-first GitHub Actions settings manager for macOS",
   "type": "module",
   "repository": {
