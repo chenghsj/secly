@@ -39,6 +39,36 @@ describe('Secly launcher', () => {
     }
   })
 
+  it('runs the CLI in production mode unless NODE_ENV is already set', () => {
+    const fixtureRoot = mkdtempSync(resolve(tmpdir(), 'secly-launcher-env-'))
+    const fixtureLauncher = resolve(fixtureRoot, 'bin/secly.mjs')
+    const runWithNodeEnv = (nodeEnv?: string) => {
+      const { NODE_ENV: _inherited, ...env } = process.env
+
+      return spawnSync(process.execPath, [fixtureLauncher], {
+        encoding: 'utf8',
+        env: nodeEnv ? { ...env, NODE_ENV: nodeEnv } : env,
+      }).stdout.trim()
+    }
+
+    try {
+      mkdirSync(resolve(fixtureRoot, 'dist/runtime'), { recursive: true })
+      cpSync(resolve(repoRoot, 'bin'), dirname(fixtureLauncher), {
+        recursive: true,
+      })
+      writeFileSync(
+        resolve(fixtureRoot, 'dist/runtime/run-cli.mjs'),
+        'console.log(process.env.NODE_ENV)\n',
+        'utf8',
+      )
+
+      expect(runWithNodeEnv()).toBe('production')
+      expect(runWithNodeEnv('development')).toBe('development')
+    } finally {
+      rmSync(fixtureRoot, { force: true, recursive: true })
+    }
+  })
+
   it('does not mistake a built source checkout for an installed package', () => {
     const fixtureRoot = mkdtempSync(resolve(tmpdir(), 'secly-launcher-source-'))
     const fixtureLauncher = resolve(fixtureRoot, 'bin/secly.mjs')

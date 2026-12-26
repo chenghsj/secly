@@ -52,7 +52,8 @@ const result = spawnSync(
       ],
   {
     cwd: usesBundledRuntime ? process.cwd() : repoRoot,
-    env: process.env,
+    // Set before anything loads React, which picks its build at import time.
+    env: { NODE_ENV: 'production', ...process.env },
     stdio: 'inherit',
   },
 )
