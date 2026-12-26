@@ -62,20 +62,17 @@ await build({
   outfile: runtimeOutputFile,
   plugins: [
     {
-      name: 'git-package-request-abort-alias',
+      // The CLI never handles web requests, so keep the server framework out.
+      name: 'cli-without-web-request',
       setup(esbuildBuild) {
         esbuildBuild.onResolve(
-          { filter: /^\.\/request-abort\.server$/ },
-          (args) => {
-            if (!args.importer.includes('/src/server/')) {
-              return null
-            }
-
-            return {
-              path: resolve(scriptDir, 'git-package/request-abort.server.ts'),
-            }
-          },
+          { filter: /^@tanstack\/react-start\/server$/ },
+          ({ path }) => ({ namespace: 'cli-stub', path }),
         )
+        esbuildBuild.onLoad({ filter: /.*/, namespace: 'cli-stub' }, () => ({
+          contents:
+            "export function getRequest() { throw new Error('The CLI has no web request.') }",
+        }))
       },
     },
   ],
