@@ -89,19 +89,19 @@ export function createEnvironmentOptions({
   emptyOptionLabel: string
   environments: GhEnvironmentSummary[]
 }): SearchableSelectItem[] {
+  // An environment that is not counted yet is listed as if it had entries.
+  const isEmpty = (environment: GhEnvironmentSummary) =>
+    getEnvironmentEntryCount(environment, activeScope) === 0
   const populatedEnvironments = environments.filter(
-    (environment) => getEnvironmentEntryCount(environment, activeScope) > 0,
+    (environment) => !isEmpty(environment),
   )
-  const emptyEnvironments = environments.filter(
-    (environment) => getEnvironmentEntryCount(environment, activeScope) === 0,
-  )
+  const emptyEnvironments = environments.filter(isEmpty)
 
   return [...populatedEnvironments, ...emptyEnvironments].map(
     (environment) => ({
-      label:
-        getEnvironmentEntryCount(environment, activeScope) === 0
-          ? `${environment.name} ${emptyOptionLabel}`
-          : environment.name,
+      label: isEmpty(environment)
+        ? `${environment.name} ${emptyOptionLabel}`
+        : environment.name,
       value: environment.name,
     }),
   )

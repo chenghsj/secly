@@ -24,56 +24,13 @@ afterEach(() => {
 })
 
 describe('loadReleaseContract', () => {
-  it('resolves the Apple Silicon release identity and artifact layout', () => {
+  it('resolves the GitHub release identity', () => {
     const repoRoot = createTestRepo({ version: '1.2.3' })
 
-    const contract = loadReleaseContract({ repoRoot })
-
-    expect(contract).toEqual({
-      artifact: {
-        baseName: 'secly-1.2.3-standalone',
-        checksumFileName: 'secly-1.2.3-standalone.sha256',
-        nativeModuleRelativePath: 'build/Release/better_sqlite3.node',
-        standaloneMarkerRelativePath: '.secly-standalone',
-        tarballFileName: 'secly-1.2.3-standalone.tar.gz',
-      },
+    expect(loadReleaseContract({ repoRoot })).toEqual({
       expectedReleaseTag: 'v1.2.3',
-      github: {
-        releaseUrl: null,
-        repository: null,
-        tapRepository: null,
-      },
-      paths: {
-        checksumPath: resolve(
-          repoRoot,
-          'dist/release/secly-1.2.3-standalone.sha256',
-        ),
-        formulaPath: resolve(repoRoot, 'dist/release/homebrew/secly.rb'),
-        nativeModulePath: resolve(
-          repoRoot,
-          'dist/package/build/Release/better_sqlite3.node',
-        ),
-        releaseRoot: resolve(repoRoot, 'dist/release'),
-        stagingRoot: resolve(repoRoot, 'dist/release/secly-1.2.3-standalone'),
-        standaloneMarkerPath: resolve(
-          repoRoot,
-          'dist/package/.secly-standalone',
-        ),
-        standaloneRoot: resolve(repoRoot, 'dist/package'),
-        tapFormulaPath: resolve(
-          repoRoot,
-          'dist/release/homebrew-tap/Formula/secly.rb',
-        ),
-        tapScaffoldPath: resolve(repoRoot, 'dist/release/homebrew-tap'),
-        tarballPath: resolve(
-          repoRoot,
-          'dist/release/secly-1.2.3-standalone.tar.gz',
-        ),
-      },
+      github: { repository: null },
       releaseTag: 'v1.2.3',
-      targetArch: 'arm64',
-      nodeFormula: 'node@22',
-      nodeMajor: '22',
       version: '1.2.3',
     })
   })
@@ -89,7 +46,7 @@ describe('loadReleaseContract', () => {
     ).toThrow('Tag v1.2.4 does not match package.json version 1.2.3.')
   })
 
-  it('derives GitHub release metadata and respects a tap override', () => {
+  it('validates and returns GitHub repository metadata', () => {
     const repoRoot = createTestRepo({ version: '1.2.3' })
 
     expect(
@@ -97,20 +54,11 @@ describe('loadReleaseContract', () => {
         githubRepository: 'chenghsj/secly',
         repoRoot,
       }).github,
-    ).toEqual({
-      releaseUrl:
-        'https://github.com/chenghsj/secly/releases/download/v1.2.3/secly-1.2.3-standalone.tar.gz',
-      repository: 'chenghsj/secly',
-      tapRepository: 'chenghsj/homebrew-secly',
-    })
+    ).toEqual({ repository: 'chenghsj/secly' })
 
-    expect(
-      loadReleaseContract({
-        githubRepository: 'chenghsj/secly',
-        repoRoot,
-        tapRepository: 'release-owner/custom-tap',
-      }).github.tapRepository,
-    ).toBe('release-owner/custom-tap')
+    expect(() =>
+      loadReleaseContract({ githubRepository: 'invalid', repoRoot }),
+    ).toThrow('GitHub repository must use the owner/repo format.')
   })
 
   it('preserves the local development version fallback', () => {

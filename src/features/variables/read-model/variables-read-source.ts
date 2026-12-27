@@ -3,6 +3,8 @@ import {
   getEnvironmentVariables,
   getRepositoryEnvironments,
   getRepositorySecrets,
+  getSecretsByEnvironment,
+  getVariablesByEnvironment,
 } from '#/server/gh-actions-settings.functions'
 import { refreshLocalGhAuthStatus } from '#/server/gh-auth.functions'
 import {
@@ -19,6 +21,8 @@ export const productionVariablesReadSource: VariablesReadSource = {
   getRepositoryEnvironments,
   getRepositorySecrets,
   getRepositoryVariables,
+  getSecretsByEnvironment,
+  getVariablesByEnvironment,
 }
 
 export const productionVariablesReadBootstrapSource: VariablesReadBootstrapSource =

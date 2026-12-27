@@ -1,12 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,10 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 const scriptsRoot = dirname(fileURLToPath(import.meta.url))
 const testRoots = []
 
-function createAdapterFixture() {
-  const repoRoot = realpathSync(
-    mkdtempSync(resolve(tmpdir(), 'secly-release-adapter-')),
-  )
+function runAdapter(environment) {
+  const repoRoot = mkdtempSync(resolve(tmpdir(), 'secly-release-adapter-'))
   const fixtureScriptsRoot = resolve(repoRoot, 'scripts')
   testRoots.push(repoRoot)
   mkdirSync(fixtureScriptsRoot)
@@ -35,12 +26,8 @@ function createAdapterFixture() {
     resolve(scriptsRoot, 'print-release-contract.mjs'),
     resolve(fixtureScriptsRoot, 'print-release-contract.mjs'),
   )
-  return { fixtureScriptsRoot, repoRoot }
-}
 
-function runAdapter(environment) {
-  const { fixtureScriptsRoot, repoRoot } = createAdapterFixture()
-  const result = spawnSync(
+  return spawnSync(
     process.execPath,
     [resolve(fixtureScriptsRoot, 'print-release-contract.mjs')],
     {
@@ -49,8 +36,6 @@ function runAdapter(environment) {
       env: { ...process.env, ...environment },
     },
   )
-
-  return { ...result, repoRoot }
 }
 
 afterEach(() => {
@@ -61,10 +46,9 @@ afterEach(() => {
 
 describe('print-release-contract workflow adapter', () => {
   it('prints GitHub Actions outputs from the release contract', () => {
-    const { repoRoot, status, stderr, stdout } = runAdapter({
+    const { status, stderr, stdout } = runAdapter({
       GITHUB_REF_NAME: 'v1.2.3',
       GITHUB_REPOSITORY: 'chenghsj/secly',
-      HOMEBREW_TAP_REPOSITORY: 'release-owner/custom-tap',
     })
 
     expect(stderr).toBe('')
@@ -72,31 +56,22 @@ describe('print-release-contract workflow adapter', () => {
     expect(stdout.trim().split('\n')).toEqual([
       'package_version=1.2.3',
       'release_tag=v1.2.3',
-      'artifact_base_name=secly-1.2.3-standalone',
-      `tarball_path=${resolve(repoRoot, 'dist/release/secly-1.2.3-standalone.tar.gz')}`,
-      `checksum_path=${resolve(repoRoot, 'dist/release/secly-1.2.3-standalone.sha256')}`,
-      'tap_repository=release-owner/custom-tap',
-      `tap_scaffold_path=${resolve(repoRoot, 'dist/release/homebrew-tap')}`,
-      `native_module_path=${resolve(repoRoot, 'dist/package/build/Release/better_sqlite3.node')}`,
-      'target_arch=arm64',
-      'node_major=22',
+      'github_repository=chenghsj/secly',
     ])
   })
 
   it('fails when required GitHub metadata is missing', () => {
-    const { status, stderr } = runAdapter({
+    const missingTag = runAdapter({
       GITHUB_REF_NAME: '',
       GITHUB_REPOSITORY: '',
-      HOMEBREW_TAP_REPOSITORY: '',
     })
 
-    expect(status).toBe(1)
-    expect(stderr).toContain('GITHUB_REF_NAME is required.')
+    expect(missingTag.status).toBe(1)
+    expect(missingTag.stderr).toContain('GITHUB_REF_NAME is required.')
 
     const missingRepository = runAdapter({
       GITHUB_REF_NAME: 'v1.2.3',
       GITHUB_REPOSITORY: '',
-      HOMEBREW_TAP_REPOSITORY: '',
     })
 
     expect(missingRepository.status).toBe(1)
@@ -107,7 +82,6 @@ describe('print-release-contract workflow adapter', () => {
     const { status, stderr } = runAdapter({
       GITHUB_REF_NAME: 'v1.2.4',
       GITHUB_REPOSITORY: 'chenghsj/secly',
-      HOMEBREW_TAP_REPOSITORY: '',
     })
 
     expect(status).toBe(1)

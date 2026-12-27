@@ -1,20 +1,13 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import { z } from 'zod'
-import { CLI_LOGIN_COMMAND } from '../lib/product'
 import type { GhAuthStatus } from './gh-auth.server'
-import { GH_CLI_INSTALL_URL, getGhAuthStatus } from './gh-auth.server'
-import {
-  getCurrentRequestSignal,
-  resolveAbortedReadRequestFallback,
-} from './request-abort.server'
+import { getGhAuthStatus } from './gh-auth.server'
+import type { ExecRunner, GhReadOptions } from './gh-read.server'
+import { assertGhReady, execGh, readGhList } from './gh-read.server'
 import { db } from './db/client'
 import { repositoryVariableLocks } from './db/schema'
 import { eq, and } from 'drizzle-orm'
 import crypto from 'node:crypto'
 import { mergeLocksAndGarbageCollect } from './db/lock-utils'
-
-const execFileAsync = promisify(execFile)
 
 const VARIABLE_READ_BACK_MAX_ATTEMPTS = 5
 const VARIABLE_READ_BACK_RETRY_DELAY_MS = 200
@@ -47,29 +40,11 @@ const repositoryVariableSchema = z.object({
   value: z.string(),
 })
 
-const repositoryVariablesSchema = z.object({
-  total_count: z.number(),
-  variables: z.array(repositoryVariableSchema),
-})
-
-type ExecRunner = (
-  file: string,
-  args: string[],
-) => Promise<{
-  stderr: string
-  stdout: string
-}>
-
-type ExecRunnerWithOptions = (
-  file: string,
-  args: string[],
-  options?: {
-    signal?: AbortSignal
-  },
-) => Promise<{
-  stderr: string
-  stdout: string
-}>
+const repositoryVariablesPagesSchema = z.array(
+  z.object({
+    variables: z.array(repositoryVariableSchema),
+  }),
+)
 
 type ExecError = Error & {
   code?: number | string
@@ -102,23 +77,6 @@ export type UpsertRepositoryVariableResult = {
   variable: GhRepositoryVariable
 }
 
-function defaultExecRunner(
-  file: string,
-  args: string[],
-  options?: {
-    signal?: AbortSignal
-  },
-) {
-  return execFileAsync(file, args, { signal: options?.signal })
-}
-
-function withExecSignal(
-  execRunner: ExecRunnerWithOptions,
-  signal?: AbortSignal,
-): ExecRunner {
-  return (file, args) => execRunner(file, args, { signal })
-}
-
 function buildGhApiArgs(...args: string[]) {
   return ['api', '--header', 'Accept: application/vnd.github+json', ...args]
 }
@@ -142,21 +100,6 @@ function getErrorText(error: unknown) {
 
 function isNotFoundError(error: unknown) {
   return /404|not found/i.test(getErrorText(error))
-}
-
-function assertGhReady(status: GhAuthStatus) {
-  if (!status.ghInstalled) {
-    throw new Error(
-      `GitHub CLI is not installed. Install it from ${GH_CLI_INSTALL_URL}.`,
-    )
-  }
-
-  if (!status.authenticated) {
-    throw new Error(
-      status.issues[0] ??
-        `GitHub CLI is not authenticated. Run ${CLI_LOGIN_COMMAND} first.`,
-    )
-  }
 }
 
 function parseRepository(repository: string) {
@@ -266,104 +209,78 @@ async function getRepositoryVariableInternal(
   }
 }
 
-export async function listManageableRepositories(options?: {
-  execRunner?: ExecRunnerWithOptions
-  signal?: AbortSignal
-  status?: GhAuthStatus
-}): Promise<GhRepositorySummary[]> {
-  const signal = options?.signal ?? getCurrentRequestSignal()
-  const execRunner = withExecSignal(
-    options?.execRunner ?? defaultExecRunner,
-    signal,
-  )
-  try {
-    const status = options?.status ?? (await getGhAuthStatus(execRunner))
-
-    assertGhReady(status)
-
-    const { stdout } = await execRunner(
-      'gh',
-      buildGhApiArgs(
-        '--method',
-        'GET',
-        '--paginate',
-        '--slurp',
-        '/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member',
-      ),
-    )
-
-    return repositoryPagesSchema
-      .parse(JSON.parse(stdout))
-      .flat()
-      .map<GhRepositorySummary>((repository) => ({
-        canManageEnvironments: Boolean(repository.permissions?.admin),
-        canManageVariables: Boolean(
-          repository.permissions?.admin ||
-          repository.permissions?.maintain ||
-          repository.permissions?.push,
+export async function listManageableRepositories(
+  options?: GhReadOptions,
+): Promise<GhRepositorySummary[]> {
+  return readGhList({
+    options,
+    read: async (execRunner) => {
+      const { stdout } = await execRunner(
+        'gh',
+        buildGhApiArgs(
+          '--method',
+          'GET',
+          '--paginate',
+          '--slurp',
+          '/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member',
         ),
-        isPrivate: repository.private,
-        name: repository.name,
-        nameWithOwner: repository.full_name,
-        ownerLogin: repository.owner.login,
-        updatedAt: repository.updated_at,
-        url: repository.html_url,
-        visibility:
-          repository.visibility ?? (repository.private ? 'private' : 'public'),
-      }))
-      .filter((repository) => repository.canManageVariables)
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-  } catch (error) {
-    return resolveAbortedReadRequestFallback({
-      error,
-      fallback: [],
-      signal,
-    })
-  }
+      )
+
+      return repositoryPagesSchema.parse(JSON.parse(stdout)).flat()
+    },
+    finish: (repositories) =>
+      repositories
+        .map<GhRepositorySummary>((repository) => ({
+          canManageEnvironments: Boolean(repository.permissions?.admin),
+          canManageVariables: Boolean(
+            repository.permissions?.admin ||
+            repository.permissions?.maintain ||
+            repository.permissions?.push,
+          ),
+          isPrivate: repository.private,
+          name: repository.name,
+          nameWithOwner: repository.full_name,
+          ownerLogin: repository.owner.login,
+          updatedAt: repository.updated_at,
+          url: repository.html_url,
+          visibility:
+            repository.visibility ??
+            (repository.private ? 'private' : 'public'),
+        }))
+        .filter((repository) => repository.canManageVariables)
+        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+  })
 }
 
 export async function listRepositoryVariables(
   repository: string,
-  options?: {
-    execRunner?: ExecRunnerWithOptions
-    signal?: AbortSignal
-    status?: GhAuthStatus
-  },
+  options?: GhReadOptions,
 ): Promise<GhRepositoryVariable[]> {
-  const signal = options?.signal ?? getCurrentRequestSignal()
-  const execRunner = withExecSignal(
-    options?.execRunner ?? defaultExecRunner,
-    signal,
-  )
-  try {
-    const status = options?.status ?? (await getGhAuthStatus(execRunner))
+  return readGhList({
+    options,
+    read: async (execRunner) => {
+      // GitHub returns at most 30 variables per page.
+      const { stdout } = await execRunner(
+        'gh',
+        buildGhApiArgs(
+          '--method',
+          'GET',
+          '--paginate',
+          '--slurp',
+          `${buildRepositoryVariablesPath(repository)}?per_page=30`,
+        ),
+      )
 
-    assertGhReady(status)
-
-    const { stdout } = await execRunner(
-      'gh',
-      buildGhApiArgs(
-        '--method',
-        'GET',
-        `${buildRepositoryVariablesPath(repository)}?per_page=100`,
-      ),
-    )
-
-    const ghVariables = repositoryVariablesSchema
-      .parse(JSON.parse(stdout))
-      .variables.map(mapRepositoryVariable)
-
-    return mergeLocksAndGarbageCollect(ghVariables, {
-      repository,
-      scope: 'repository-variables',
-    }).sort((left, right) => left.name.localeCompare(right.name))
-  } catch (error) {
-    return resolveAbortedReadRequestFallback({
-      error,
-      fallback: [],
-      signal,
-    })
-  }
+      return repositoryVariablesPagesSchema
+        .parse(JSON.parse(stdout))
+        .flatMap((page) => page.variables.map(mapRepositoryVariable))
+    },
+    finish: (variables) =>
+      mergeLocksAndGarbageCollect(variables, {
+        repository,
+        scope: 'repository-variables',
+      }).sort((left, right) => left.name.localeCompare(right.name)),
+  })
 }
 
 export async function upsertRepositoryVariable(
@@ -375,7 +292,7 @@ export async function upsertRepositoryVariable(
     status?: GhAuthStatus
   },
 ): Promise<UpsertRepositoryVariableResult> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)
@@ -435,7 +352,7 @@ export async function deleteRepositoryVariable(
     status?: GhAuthStatus
   },
 ): Promise<void> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)

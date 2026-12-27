@@ -51,6 +51,7 @@ export const scopeTabDisplayOrder: SettingsScope[] = [
   'environment-secrets',
 ]
 
+/** Null while the environment's entries have not been counted yet. */
 export function getEnvironmentEntryCount(
   environment: GhEnvironmentSummary,
   activeScope: SettingsScope,
@@ -86,7 +87,8 @@ export function resolvePreferredEnvironmentName({
   ) {
     return (
       environments.find(
-        (environment) => getEnvironmentEntryCount(environment, activeScope) > 0,
+        (environment) =>
+          (getEnvironmentEntryCount(environment, activeScope) ?? 0) > 0,
       )?.name ?? ''
     )
   }

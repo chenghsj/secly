@@ -1,24 +1,48 @@
 name: Release
 
-# Optional configuration:
-# - Repository variable: HOMEBREW_TAP_REPOSITORY
-#   Defaults to <owner>/homebrew-<repo> when unset.
-# - Repository secret: HOMEBREW_TAP_PUSH_TOKEN
-#   When set, the generated tap scaffold is pushed to the tap repository.
-
 on:
   push:
     tags:
       - 'v*'
 
 jobs:
+  validate:
+    name: Validate Node.js ${{ matrix.node-version }}
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version:
+          - '22'
+          - '24'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run checks
+        run: npm run check
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Test packaged npx runtime
+        run: npm run test:github-package
+
   release:
+    name: Publish GitHub release
+    needs: validate
     runs-on: macos-14
     permissions:
       contents: write
-    env:
-      HOMEBREW_TAP_PUSH_TOKEN: ${{ secrets.HOMEBREW_TAP_PUSH_TOKEN }}
-      HOMEBREW_TAP_REPOSITORY: ${{ vars.HOMEBREW_TAP_REPOSITORY }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -32,109 +56,35 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ steps.release_meta.outputs.node_major }}
+          node-version: '24'
           cache: npm
 
-      - name: Install dependencies
-        run: npm ci --target_arch=${{ steps.release_meta.outputs.target_arch }}
-
-      - name: Run unit tests
-        run: npm test
-
-      - name: Run Homebrew smoke test
+      - name: Smoke test the tagged GitHub package
         env:
-          SECLY_HOMEBREW_HOMEPAGE: https://github.com/${{ github.repository }}
-        run: npm run test:homebrew
-
-      - name: Verify standalone architecture
-        env:
-          NATIVE_MODULE_PATH: ${{ steps.release_meta.outputs.native_module_path }}
-          TARGET_ARCH: ${{ steps.release_meta.outputs.target_arch }}
+          EXPECTED_VERSION: ${{ steps.release_meta.outputs.package_version }}
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          [[ -f "$NATIVE_MODULE_PATH" ]]
+          test_home="$RUNNER_TEMP/secly-tag-home"
+          npm_cache="$RUNNER_TEMP/secly-tag-npm-cache"
+          mkdir -p "$test_home"
 
-          module_architecture="$(lipo -archs "$NATIVE_MODULE_PATH")"
-          if [[ "$module_architecture" != "$TARGET_ARCH" ]]; then
-            echo "Expected $NATIVE_MODULE_PATH to be $TARGET_ARCH, got: $module_architecture" >&2
-            exit 1
-          fi
+          actual_version="$(HOME="$test_home" npx --yes --cache "$npm_cache" "$GITHUB_REPOSITORY#$GITHUB_REF_NAME" --version)"
+          [[ "$actual_version" == "$EXPECTED_VERSION" ]]
+          [[ ! -e "$test_home/.local/bin/secly" ]]
 
-      - name: Publish GitHub release assets
+      - name: Create GitHub release
         env:
-          CHECKSUM_PATH: ${{ steps.release_meta.outputs.checksum_path }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
-          TARBALL_PATH: ${{ steps.release_meta.outputs.tarball_path }}
         shell: bash
         run: |
           set -Eeuo pipefail
-
-          [[ -f "$TARBALL_PATH" ]]
-          [[ -f "$CHECKSUM_PATH" ]]
 
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$TARBALL_PATH" "$CHECKSUM_PATH" --repo "$GITHUB_REPOSITORY" --clobber
+            echo "GitHub release $RELEASE_TAG already exists."
             exit 0
           fi
 
-          gh release create "$RELEASE_TAG" "$TARBALL_PATH" "$CHECKSUM_PATH" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --generate-notes
-
-      - name: Build Homebrew tap scaffold
-        env:
-          RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
-          TAP_REPOSITORY: ${{ steps.release_meta.outputs.tap_repository }}
-        run: |
-          npm run build:tap -- \
-            --github-repo "$GITHUB_REPOSITORY" \
-            --release-tag "$RELEASE_TAG" \
-            --tap "$TAP_REPOSITORY" \
-            --homepage "https://github.com/$GITHUB_REPOSITORY"
-
-      - name: Validate generated tap scaffold
-        env:
-          TAP_SCAFFOLD_PATH: ${{ steps.release_meta.outputs.tap_scaffold_path }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          ruby -c "$TAP_SCAFFOLD_PATH/Formula/secly.rb"
-          brew style "$TAP_SCAFFOLD_PATH/Formula/secly.rb"
-          ruby -e 'require "yaml"; YAML.load_file(ARGV.fetch(0))' "$TAP_SCAFFOLD_PATH/.github/workflows/validate.yml"
-
-      - name: Upload tap scaffold artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: homebrew-tap-${{ steps.release_meta.outputs.release_tag }}
-          path: ${{ steps.release_meta.outputs.tap_scaffold_path }}
-
-      - name: Publish tap repository
-        if: ${{ env.HOMEBREW_TAP_PUSH_TOKEN != '' }}
-        env:
-          RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
-          TAP_SCAFFOLD_PATH: ${{ steps.release_meta.outputs.tap_scaffold_path }}
-          TAP_REPOSITORY: ${{ steps.release_meta.outputs.tap_repository }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          temp_root="$(mktemp -d)"
-          trap 'rm -rf -- "$temp_root"' EXIT
-
-          git clone "https://x-access-token:${HOMEBREW_TAP_PUSH_TOKEN}@github.com/${TAP_REPOSITORY}.git" "$temp_root/tap"
-          rsync -a --delete --exclude '.git/' "$TAP_SCAFFOLD_PATH/" "$temp_root/tap/"
-
-          cd "$temp_root/tap"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          if [[ -z "$(git status --short)" ]]; then
-            echo "No tap changes to publish."
-            exit 0
-          fi
-
-          git add .
-          git commit -m "Release ${RELEASE_TAG}"
-          git push origin HEAD:main
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --generate-notes

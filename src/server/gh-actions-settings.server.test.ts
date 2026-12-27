@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CLI_LOGIN_COMMAND } from '../lib/product'
 import {
   createRepositoryEnvironment,
@@ -7,11 +7,13 @@ import {
   listEnvironmentVariables,
   listRepositoryEnvironments,
   listRepositorySecrets,
+  listVariablesByEnvironment,
   upsertEnvironmentSecret,
   upsertEnvironmentVariable,
   upsertRepositorySecret,
 } from './gh-actions-settings.server'
 import type { GhAuthStatus } from './gh-auth.server'
+import type * as GhActionsSettingsServer from './gh-actions-settings.server'
 
 vi.mock('#/server/db/client', () => ({
   db: {
@@ -96,6 +98,88 @@ describe('listRepositorySecrets', () => {
       expect.any(Array),
       expect.objectContaining({ signal }),
     )
+  })
+})
+
+describe('auth checks', () => {
+  let settings: typeof GhActionsSettingsServer
+
+  function createGhRunner() {
+    return vi.fn(
+      async (
+        _file: string,
+        args: string[],
+        options?: { signal?: AbortSignal },
+      ) => {
+        // Let a caller abort while the command is still running, as gh would.
+        await Promise.resolve()
+
+        if (options?.signal?.aborted) {
+          throw Object.assign(new Error('The operation was aborted'), {
+            code: 'ABORT_ERR',
+          })
+        }
+
+        return {
+          stderr: '',
+          stdout: JSON.stringify(
+            args[0] === 'auth'
+              ? {
+                  hosts: {
+                    'github.com': [
+                      {
+                        active: true,
+                        host: 'github.com',
+                        login: 'chenghsj',
+                        state: 'success',
+                      },
+                    ],
+                  },
+                }
+              : [{ name: 'API_KEY', updatedAt: '2026-04-19T12:00:00Z' }],
+          ),
+        }
+      },
+    )
+  }
+
+  function countAuthChecks(execRunner: ReturnType<typeof createGhRunner>) {
+    return execRunner.mock.calls.filter(([, args]) => args[0] === 'auth').length
+  }
+
+  beforeEach(async () => {
+    vi.resetModules()
+    settings = await import('./gh-actions-settings.server')
+  })
+
+  it('reuses the recent auth status for reads but not for writes', async () => {
+    const execRunner = createGhRunner()
+
+    await settings.listRepositorySecrets('cheng/foo', { execRunner })
+    await settings.listEnvironmentSecrets('cheng/foo', 'prod', { execRunner })
+    expect(countAuthChecks(execRunner)).toBe(1)
+
+    await settings.deleteRepositorySecret('cheng/foo', 'API_KEY', {
+      execRunner,
+    })
+    expect(countAuthChecks(execRunner)).toBe(2)
+  })
+
+  it('keeps a shared auth check alive when one of its reads is aborted', async () => {
+    const execRunner = createGhRunner()
+    const controller = new AbortController()
+    const abortedRead = settings.listRepositorySecrets('cheng/foo', {
+      execRunner,
+      signal: controller.signal,
+    })
+    const activeRead = settings.listRepositorySecrets('cheng/foo', {
+      execRunner,
+    })
+    controller.abort()
+
+    await expect(abortedRead).resolves.toEqual([])
+    await expect(activeRead).resolves.toHaveLength(1)
+    expect(countAuthChecks(execRunner)).toBe(1)
   })
 })
 
@@ -202,46 +286,24 @@ describe('upsertEnvironmentSecret', () => {
 })
 
 describe('listRepositoryEnvironments', () => {
-  it('maps repository environments from the deployments API', async () => {
-    const execRunner = vi
-      .fn()
-      .mockResolvedValueOnce({
-        stderr: '',
-        stdout: JSON.stringify({
-          environments: [
-            {
-              created_at: '2026-04-18T12:00:00Z',
-              html_url:
-                'https://github.com/cheng/foo/deployments/activity_log?environments_filter=preview',
-              name: 'preview',
-              protection_rules: [{ type: 'wait_timer' }],
-              updated_at: '2026-04-19T12:00:00Z',
-            },
-          ],
-          total_count: 1,
-        }),
-      })
-      .mockResolvedValueOnce({
-        stderr: '',
-        stdout: JSON.stringify([
-          {
-            createdAt: '2026-04-18T12:30:00Z',
-            name: 'API_BASE_URL',
-            updatedAt: '2026-04-19T12:30:00Z',
-            value: 'https://example.com',
-          },
-        ]),
-      })
-      .mockResolvedValueOnce({
-        stderr: '',
-        stdout: JSON.stringify([
-          {
-            name: 'API_TOKEN',
-            updatedAt: '2026-04-19T12:45:00Z',
-            visibility: 'private',
-          },
-        ]),
-      })
+  it('maps every page of environments without listing their entries', async () => {
+    const createPage = (name: string) => ({
+      environments: [
+        {
+          created_at: '2026-04-18T12:00:00Z',
+          html_url:
+            'https://github.com/cheng/foo/deployments/activity_log?environments_filter=preview',
+          name,
+          protection_rules: [{ type: 'wait_timer' }],
+          updated_at: '2026-04-19T12:00:00Z',
+        },
+      ],
+      total_count: 2,
+    })
+    const execRunner = vi.fn().mockResolvedValue({
+      stderr: '',
+      stdout: JSON.stringify([createPage('production'), createPage('preview')]),
+    })
 
     const environments = await listRepositoryEnvironments('cheng/foo', {
       execRunner,
@@ -252,10 +314,45 @@ describe('listRepositoryEnvironments', () => {
       expect.objectContaining({
         name: 'preview',
         protectionRulesCount: 1,
-        secretCount: 1,
-        variableCount: 1,
+        secretCount: null,
+        variableCount: null,
       }),
+      expect.objectContaining({ name: 'production' }),
     ])
+    expect(execRunner).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('listVariablesByEnvironment', () => {
+  it('lists each environment once and keeps the results apart', async () => {
+    const execRunner = vi.fn(async (_file: string, args: string[]) => ({
+      stderr: '',
+      stdout: JSON.stringify([
+        {
+          createdAt: '2026-04-18T12:30:00Z',
+          name: `FROM_${args.at(-1)}`,
+          updatedAt: '2026-04-19T12:30:00Z',
+          value: 'true',
+        },
+      ]),
+    }))
+
+    const environments = await listVariablesByEnvironment(
+      'cheng/foo',
+      ['preview', 'production'],
+      { execRunner, status: createStatus() },
+    )
+
+    expect(
+      environments.map(({ environmentName, variables }) => [
+        environmentName,
+        variables.map(({ name }) => name),
+      ]),
+    ).toEqual([
+      ['preview', ['FROM_preview']],
+      ['production', ['FROM_production']],
+    ])
+    expect(execRunner).toHaveBeenCalledTimes(2)
   })
 })
 

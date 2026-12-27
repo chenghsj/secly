@@ -111,6 +111,7 @@ describe('getUiBuildStatus', () => {
       writeFileSync(sourceFile, 'export {}\n', 'utf8')
       writeFileSync(serverEntry, 'export default { fetch() {} }\n', 'utf8')
       writeFileSync(clientAsset, 'console.log("asset")\n', 'utf8')
+      writeFileSync(join(repoRoot, 'dist/.secly-git-package'), '', 'utf8')
       writeFileSync(packageJsonPath, '{}\n', 'utf8')
       writeFileSync(viteConfigPath, 'export default {}\n', 'utf8')
 
@@ -122,6 +123,7 @@ describe('getUiBuildStatus', () => {
       utimesSync(sourceFile, newerTime, newerTime)
 
       expect(getUiBuildStatus(repoRoot)).toBe('stale')
+      expect(getUiBuildStatus(repoRoot, { packageMode: true })).toBe('ready')
     } finally {
       rmSync(repoRoot, { force: true, recursive: true })
     }
@@ -277,7 +279,7 @@ describe('launchUi security validation', () => {
     mkdirSync(dirname(serverEntry), { recursive: true })
 
     // Bypasses the UI build
-    writeFileSync(join(repoRoot, '.secly-standalone'), '', 'utf8')
+    writeFileSync(join(repoRoot, 'dist/.secly-git-package'), '', 'utf8')
     writeFileSync(
       serverEntry,
       `export default {
@@ -298,6 +300,7 @@ describe('launchUi security validation', () => {
       host: '127.0.0.1',
       port: testPort,
       noOpen: true,
+      packageMode: true,
       repoRoot,
     })
 

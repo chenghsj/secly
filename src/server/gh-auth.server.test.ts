@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CLI_LOGIN_COMMAND } from '../lib/product'
+import type * as GhAuthServer from './gh-auth.server'
 import {
   buildLocalCliLoginCommand,
   cancelGhAuthLogin,
@@ -98,6 +99,99 @@ describe('getGhAuthStatus', () => {
     expect(status.authenticated).toBe(false)
     expect(status.activeAccount).toBeNull()
     expect(status.issues[0]).toContain('No active GitHub CLI session')
+  })
+})
+
+describe('getRecentGhAuthStatus', () => {
+  let auth: typeof GhAuthServer
+
+  function createAuthRunner(hosts: Record<string, unknown[]>) {
+    return vi.fn(async (_file: string, _args: string[]) => ({
+      stderr: '',
+      stdout: JSON.stringify({ hosts }),
+    }))
+  }
+
+  function createSignedInRunner(login = 'chenghsj') {
+    return createAuthRunner({
+      'github.com': [
+        { active: true, host: 'github.com', login, state: 'success' },
+      ],
+    })
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers()
+    vi.resetModules()
+    auth = await import('./gh-auth.server')
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('reuses a signed-in status for five seconds, then checks again', async () => {
+    const execRunner = createSignedInRunner()
+
+    await auth.getRecentGhAuthStatus(execRunner)
+    vi.advanceTimersByTime(4_999)
+    await auth.getRecentGhAuthStatus(execRunner)
+    expect(execRunner).toHaveBeenCalledTimes(1)
+
+    vi.advanceTimersByTime(1)
+    await auth.getRecentGhAuthStatus(execRunner)
+    expect(execRunner).toHaveBeenCalledTimes(2)
+  })
+
+  it('shares one check between concurrent reads', async () => {
+    const execRunner = createSignedInRunner()
+
+    await Promise.all([
+      auth.getRecentGhAuthStatus(execRunner),
+      auth.getRecentGhAuthStatus(execRunner),
+    ])
+
+    expect(execRunner).toHaveBeenCalledTimes(1)
+  })
+
+  it('lets a direct check bypass and replace the recent status', async () => {
+    const nextRunner = createSignedInRunner('octocat')
+
+    await auth.getRecentGhAuthStatus(createSignedInRunner())
+    await auth.getGhAuthStatus(nextRunner)
+    const status = await auth.getRecentGhAuthStatus(nextRunner)
+
+    expect(nextRunner).toHaveBeenCalledTimes(1)
+    expect(status.activeAccount?.login).toBe('octocat')
+  })
+
+  it('never reuses a signed-out status or a failed check', async () => {
+    const signedOutRunner = createAuthRunner({})
+    const failingRunner = vi.fn().mockRejectedValue(new Error('gh crashed'))
+
+    await auth.getRecentGhAuthStatus(signedOutRunner)
+    await expect(auth.getRecentGhAuthStatus(failingRunner)).rejects.toThrow(
+      'gh crashed',
+    )
+    const status = await auth.getRecentGhAuthStatus(createSignedInRunner())
+
+    expect(status.authenticated).toBe(true)
+  })
+
+  it('forgets the recent status even when an account change fails', async () => {
+    const execRunner = createSignedInRunner()
+    const failingRunner = vi.fn().mockRejectedValue(new Error('logout failed'))
+    const status = await auth.getRecentGhAuthStatus(execRunner)
+
+    await expect(
+      auth.logoutGhAuthAccount('chenghsj', {
+        execRunner: failingRunner,
+        status,
+      }),
+    ).rejects.toThrow('logout failed')
+    await auth.getRecentGhAuthStatus(execRunner)
+
+    expect(execRunner).toHaveBeenCalledTimes(2)
   })
 })
 
