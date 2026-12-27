@@ -3,12 +3,12 @@ import { CLI_LOGIN_COMMAND } from '#/lib/product'
 import { createVariablesReadBootstrapLoader } from '#/features/variables/read-model/variables-read-bootstrap'
 
 const mocks = vi.hoisted(() => ({
-  getEnvironmentSecrets: vi.fn(),
-  getEnvironmentVariables: vi.fn(),
   getManageableRepositories: vi.fn(),
   getRepositoryEnvironments: vi.fn(),
   getRepositorySecrets: vi.fn(),
   getRepositoryVariables: vi.fn(),
+  getSecretsByEnvironment: vi.fn(),
+  getVariablesByEnvironment: vi.fn(),
   redirect: vi.fn((value: { to: string }) => value),
   refreshLocalGhAuthStatus: vi.fn(),
 }))
@@ -18,12 +18,14 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 
 const loadVariablesReadBootstrap = createVariablesReadBootstrapLoader({
-  getEnvironmentSecrets: mocks.getEnvironmentSecrets,
-  getEnvironmentVariables: mocks.getEnvironmentVariables,
+  getEnvironmentSecrets: vi.fn(),
+  getEnvironmentVariables: vi.fn(),
   getManageableRepositories: mocks.getManageableRepositories,
   getRepositoryEnvironments: mocks.getRepositoryEnvironments,
   getRepositorySecrets: mocks.getRepositorySecrets,
   getRepositoryVariables: mocks.getRepositoryVariables,
+  getSecretsByEnvironment: mocks.getSecretsByEnvironment,
+  getVariablesByEnvironment: mocks.getVariablesByEnvironment,
   refreshAuthStatus: mocks.refreshLocalGhAuthStatus,
 })
 
@@ -77,26 +79,19 @@ function createRepositories() {
 }
 
 function createEnvironments() {
-  return [
-    {
-      createdAt: '2026-04-19T00:00:00Z',
-      htmlUrl: 'https://github.com/cheng/foo/environments/preview',
-      name: 'preview',
-      protectionRulesCount: 0,
-      secretCount: 1,
-      updatedAt: '2026-04-20T00:00:00Z',
-      variableCount: 0,
-    },
-    {
-      createdAt: '2026-04-19T00:00:00Z',
-      htmlUrl: 'https://github.com/cheng/foo/environments/production',
-      name: 'production',
-      protectionRulesCount: 0,
-      secretCount: 0,
-      updatedAt: '2026-04-21T00:00:00Z',
-      variableCount: 2,
-    },
-  ]
+  return ['preview', 'production'].map((name) => ({
+    createdAt: '2026-04-19T00:00:00Z',
+    htmlUrl: `https://github.com/cheng/foo/environments/${name}`,
+    name,
+    protectionRulesCount: 0,
+    secretCount: null,
+    updatedAt: '2026-04-20T00:00:00Z',
+    variableCount: null,
+  }))
+}
+
+type ByEnvironmentRequest = {
+  data: { environmentNames: string[]; repository: string }
 }
 
 beforeEach(() => {
@@ -120,33 +115,92 @@ beforeEach(() => {
     },
   ])
   mocks.getRepositoryEnvironments.mockResolvedValue(createEnvironments())
-  mocks.getEnvironmentVariables.mockResolvedValue([
-    {
-      createdAt: '2026-04-19T00:00:00Z',
-      name: 'FEATURE_FLAG',
-      updatedAt: '2026-04-20T00:00:00Z',
-      value: 'enabled',
-    },
-  ])
-  mocks.getEnvironmentSecrets.mockResolvedValue([
-    {
-      name: 'PROD_TOKEN',
-      updatedAt: '2026-04-20T00:00:00Z',
-      visibility: 'selected',
-    },
-  ])
+  // Only production has a variable, and only preview has a secret.
+  mocks.getVariablesByEnvironment.mockImplementation(
+    async ({ data }: ByEnvironmentRequest) =>
+      data.environmentNames.map((environmentName) => ({
+        environmentName,
+        variables:
+          environmentName === 'production'
+            ? [
+                {
+                  createdAt: '2026-04-19T00:00:00Z',
+                  name: 'FEATURE_FLAG',
+                  updatedAt: '2026-04-20T00:00:00Z',
+                  value: 'enabled',
+                },
+              ]
+            : [],
+      })),
+  )
+  mocks.getSecretsByEnvironment.mockImplementation(
+    async ({ data }: ByEnvironmentRequest) =>
+      data.environmentNames.map((environmentName) => ({
+        environmentName,
+        secrets:
+          environmentName === 'preview'
+            ? [
+                {
+                  name: 'PREVIEW_TOKEN',
+                  updatedAt: '2026-04-20T00:00:00Z',
+                  visibility: 'selected',
+                },
+              ]
+            : [],
+      })),
+  )
 })
 
 describe('loadVariablesReadBootstrap', () => {
-  it('redirects unauthenticated users to connect before loading repositories', async () => {
+  it('redirects unauthenticated users to connect even though early reads fail', async () => {
     mocks.refreshLocalGhAuthStatus.mockResolvedValue(createAuthStatus(false))
+    mocks.getManageableRepositories.mockRejectedValue(new Error('signed out'))
+    mocks.getRepositoryVariables.mockRejectedValue(new Error('signed out'))
 
     await expect(
-      loadVariablesReadBootstrap({ scope: 'repository-variables' }),
+      loadVariablesReadBootstrap({
+        repository: 'cheng/foo',
+        scope: 'repository-variables',
+      }),
     ).rejects.toEqual({ to: '/connect' })
 
     expect(mocks.redirect).toHaveBeenCalledWith({ to: '/connect' })
-    expect(mocks.getManageableRepositories).not.toHaveBeenCalled()
+  })
+
+  it('starts every read that the URL already names before the auth check settles', async () => {
+    mocks.refreshLocalGhAuthStatus.mockReturnValue(new Promise(() => {}))
+
+    void loadVariablesReadBootstrap({
+      environment: 'production',
+      repository: 'cheng/foo',
+      scope: 'environment-variables',
+    })
+
+    expect(mocks.getManageableRepositories).toHaveBeenCalledTimes(1)
+    expect(mocks.getRepositoryEnvironments).toHaveBeenCalledTimes(1)
+    expect(mocks.getVariablesByEnvironment).toHaveBeenCalledWith({
+      data: { environmentNames: ['production'], repository: 'cheng/foo' },
+    })
+  })
+
+  it('ignores a failed read of a requested repository that is not manageable', async () => {
+    mocks.getRepositoryVariables.mockImplementation(
+      async ({ data }: { data: { repository: string } }) => {
+        if (data.repository === 'someone/else') {
+          throw new Error('HTTP 404')
+        }
+
+        return []
+      },
+    )
+
+    const data = await loadVariablesReadBootstrap({
+      repository: 'someone/else',
+      scope: 'repository-variables',
+    })
+
+    expect(data.initialRepository).toBe('cheng/foo')
+    expect(data.repositoryVariablesRepository).toBe('cheng/foo')
   })
 
   it('preloads repository variables for the requested repository scope', async () => {
@@ -191,69 +245,55 @@ describe('loadVariablesReadBootstrap', () => {
       scope: 'environment-variables',
     })
 
-    expect(mocks.getRepositoryEnvironments).toHaveBeenCalledWith({
+    expect(mocks.getVariablesByEnvironment).toHaveBeenLastCalledWith({
       data: {
-        repository: 'cheng/foo',
-      },
-    })
-    expect(mocks.getEnvironmentVariables).toHaveBeenCalledWith({
-      data: {
-        environmentName: 'production',
+        environmentNames: ['preview', 'production'],
         repository: 'cheng/foo',
       },
     })
     expect(data.initialRepository).toBe('cheng/foo')
     expect(data.environmentsRepository).toBe('cheng/foo')
+    expect(data.environments.map(({ variableCount }) => variableCount)).toEqual(
+      [0, 1],
+    )
     expect(data.environmentVariablesKey).toBe('cheng/foo:production')
     expect(data.environmentVariables).toHaveLength(1)
   })
 
-  it('does not preload environment variables when every environment is empty', async () => {
-    mocks.getRepositoryEnvironments.mockResolvedValue([
-      {
-        createdAt: '2026-04-19T00:00:00Z',
-        htmlUrl: 'https://github.com/cheng/foo/environments/preview',
-        name: 'preview',
-        protectionRulesCount: 0,
-        secretCount: 0,
-        updatedAt: '2026-04-20T00:00:00Z',
-        variableCount: 0,
-      },
-    ])
+  it('shows a requested environment without counting the others', async () => {
+    const data = await loadVariablesReadBootstrap({
+      environment: 'preview',
+      repository: 'cheng/foo',
+      scope: 'environment-variables',
+    })
+
+    expect(mocks.getVariablesByEnvironment).toHaveBeenCalledTimes(1)
+    expect(mocks.getVariablesByEnvironment).toHaveBeenCalledWith({
+      data: { environmentNames: ['preview'], repository: 'cheng/foo' },
+    })
+    expect(data.environments.map(({ variableCount }) => variableCount)).toEqual(
+      [0, null],
+    )
+    expect(data.environmentVariablesKey).toBe('cheng/foo:preview')
+    expect(data.environmentVariables).toEqual([])
+  })
+
+  it('does not select an environment when every environment is empty', async () => {
+    mocks.getRepositoryEnvironments.mockResolvedValue(
+      createEnvironments().slice(0, 1),
+    )
 
     const data = await loadVariablesReadBootstrap({
       repository: 'cheng/foo',
       scope: 'environment-variables',
     })
 
-    expect(mocks.getEnvironmentVariables).not.toHaveBeenCalled()
     expect(data.environmentsRepository).toBe('cheng/foo')
     expect(data.environmentVariablesKey).toBe('')
     expect(data.environmentVariables).toEqual([])
   })
 
   it('preloads environment secrets for the resolved environment secret scope', async () => {
-    mocks.getRepositoryEnvironments.mockResolvedValue([
-      {
-        createdAt: '2026-04-19T00:00:00Z',
-        htmlUrl: 'https://github.com/cheng/foo/environments/preview',
-        name: 'preview',
-        protectionRulesCount: 0,
-        secretCount: 0,
-        updatedAt: '2026-04-20T00:00:00Z',
-        variableCount: 2,
-      },
-      {
-        createdAt: '2026-04-19T00:00:00Z',
-        htmlUrl: 'https://github.com/cheng/foo/environments/production',
-        name: 'production',
-        protectionRulesCount: 0,
-        secretCount: 1,
-        updatedAt: '2026-04-21T00:00:00Z',
-        variableCount: 0,
-      },
-    ])
-
     const data = await loadVariablesReadBootstrap({
       environment: 'missing',
       repository: 'cheng/foo',
@@ -265,13 +305,8 @@ describe('loadVariablesReadBootstrap', () => {
         repository: 'cheng/foo',
       },
     })
-    expect(mocks.getEnvironmentSecrets).toHaveBeenCalledWith({
-      data: {
-        environmentName: 'production',
-        repository: 'cheng/foo',
-      },
-    })
-    expect(data.environmentSecretsKey).toBe('cheng/foo:production')
+    expect(mocks.getVariablesByEnvironment).not.toHaveBeenCalled()
+    expect(data.environmentSecretsKey).toBe('cheng/foo:preview')
     expect(data.environmentSecrets).toHaveLength(1)
   })
 })

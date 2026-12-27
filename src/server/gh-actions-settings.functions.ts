@@ -10,6 +10,8 @@ import {
   listEnvironmentVariables,
   listRepositoryEnvironments,
   listRepositorySecrets,
+  listSecretsByEnvironment,
+  listVariablesByEnvironment,
   upsertEnvironmentSecret,
   upsertEnvironmentVariable,
   upsertRepositorySecret,
@@ -21,6 +23,11 @@ const repositoryInputSchema = z.object({
 
 const repositoryEnvironmentInputSchema = z.object({
   environmentName: z.string().trim().min(1),
+  repository: z.string().trim().min(1),
+})
+
+const repositoryEnvironmentsInputSchema = z.object({
+  environmentNames: z.array(z.string().trim().min(1)),
   repository: z.string().trim().min(1),
 })
 
@@ -113,6 +120,14 @@ export const getEnvironmentVariables = createServerFn({
     listEnvironmentVariables(data.repository, data.environmentName),
   )
 
+export const getVariablesByEnvironment = createServerFn({
+  method: 'POST',
+})
+  .inputValidator(repositoryEnvironmentsInputSchema)
+  .handler(({ data }) =>
+    listVariablesByEnvironment(data.repository, data.environmentNames),
+  )
+
 export const saveEnvironmentVariable = createServerFn({
   method: 'POST',
 })
@@ -140,6 +155,14 @@ export const getEnvironmentSecrets = createServerFn({
   .inputValidator(repositoryEnvironmentInputSchema)
   .handler(({ data }) =>
     listEnvironmentSecrets(data.repository, data.environmentName),
+  )
+
+export const getSecretsByEnvironment = createServerFn({
+  method: 'POST',
+})
+  .inputValidator(repositoryEnvironmentsInputSchema)
+  .handler(({ data }) =>
+    listSecretsByEnvironment(data.repository, data.environmentNames),
   )
 
 export const saveEnvironmentSecret = createServerFn({

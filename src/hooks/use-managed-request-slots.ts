@@ -36,6 +36,14 @@ export function createManagedRequestController<TKind extends string>(
     return requestKinds.some((kind) => slots[kind].controller !== null)
   }
 
+  function getActiveManagedRequest<T>(kind: TKind, requestKey: string) {
+    const slot = slots[kind]
+
+    return slot.requestKey === requestKey
+      ? (slot.promise as Promise<T | undefined> | null)
+      : null
+  }
+
   function abortManagedRequest(kind: TKind) {
     const slot = slots[kind]
 
@@ -84,8 +92,10 @@ export function createManagedRequestController<TKind extends string>(
   }) {
     const slot = slots[kind]
 
-    if (slot.requestKey === requestKey && slot.promise) {
-      return slot.promise as Promise<T | undefined>
+    const activeRequest = getActiveManagedRequest<T>(kind, requestKey)
+
+    if (activeRequest) {
+      return activeRequest
     }
 
     slot.controller?.abort()
@@ -138,6 +148,7 @@ export function createManagedRequestController<TKind extends string>(
   return {
     abortManagedRequest,
     abortManagedRequests,
+    getActiveManagedRequest,
     hasActiveManagedRequest,
     runManagedRequest,
   }

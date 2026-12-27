@@ -120,17 +120,19 @@ function packagedEnvironmentWithSignedInGh() {
       },
     ],
   ]
-  const variables = {
-    total_count: 1,
-    variables: [
-      {
-        created_at: timestamp,
-        name: 'SMOKE_VARIABLE',
-        updated_at: timestamp,
-        value: 'ok',
-      },
-    ],
-  }
+  const variablePages = [
+    {
+      total_count: 1,
+      variables: [
+        {
+          created_at: timestamp,
+          name: 'SMOKE_VARIABLE',
+          updated_at: timestamp,
+          value: 'ok',
+        },
+      ],
+    },
+  ]
 
   mkdirSync(fakeBin, { recursive: true })
   writeFileSync(
@@ -140,7 +142,7 @@ function packagedEnvironmentWithSignedInGh() {
       'case "$*" in',
       `  'auth status'*) echo '${JSON.stringify(authStatus)}' ;;`,
       `  *'/user/repos'*) echo '${JSON.stringify(repositoryPages)}' ;;`,
-      `  *'/actions/variables'*) echo '${JSON.stringify(variables)}' ;;`,
+      `  *'/actions/variables'*) echo '${JSON.stringify(variablePages)}' ;;`,
       '  *) echo "Unexpected gh call: $*" >&2; exit 1 ;;',
       'esac',
       '',

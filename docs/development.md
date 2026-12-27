@@ -59,7 +59,9 @@ secly/
    operations; Secly does not store an app-managed OAuth token.
 5. Reads reuse a signed-in auth status for up to five seconds. Writes, login,
    and account changes always check GitHub CLI again.
-6. Runtime data remains under `~/Library/Application Support/secly`.
+6. Reads run alongside the auth check, but their results are only used once it
+   confirms the session. At most 20 `gh` reads run at a time.
+7. Runtime data remains under `~/Library/Application Support/secly`.
 
 The Variables screen keeps orchestration split across focused seams:
 

@@ -1,20 +1,9 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import { z } from 'zod'
-import { CLI_LOGIN_COMMAND } from '../lib/product'
 import type { GhAuthStatus } from './gh-auth.server'
-import {
-  GH_CLI_INSTALL_URL,
-  getGhAuthStatus,
-  getRecentGhAuthStatus,
-} from './gh-auth.server'
-import {
-  getCurrentRequestSignal,
-  resolveAbortedReadRequestFallback,
-} from './request-abort.server'
+import { getGhAuthStatus } from './gh-auth.server'
+import type { ExecRunner, GhReadOptions } from './gh-read.server'
+import { assertGhReady, execGh, readGhList } from './gh-read.server'
 import { mergeLocksAndGarbageCollect } from './db/lock-utils'
-
-const execFileAsync = promisify(execFile)
 
 const SECRET_READ_BACK_MAX_ATTEMPTS = 5
 const SECRET_READ_BACK_RETRY_DELAY_MS = 200
@@ -42,29 +31,11 @@ const environmentSchema = z.object({
   updated_at: z.string(),
 })
 
-const environmentsResponseSchema = z.object({
-  environments: z.array(environmentSchema),
-  total_count: z.number(),
-})
-
-type ExecRunner = (
-  file: string,
-  args: string[],
-) => Promise<{
-  stderr: string
-  stdout: string
-}>
-
-type ExecRunnerWithOptions = (
-  file: string,
-  args: string[],
-  options?: {
-    signal?: AbortSignal
-  },
-) => Promise<{
-  stderr: string
-  stdout: string
-}>
+const environmentsPagesSchema = z.array(
+  z.object({
+    environments: z.array(environmentSchema),
+  }),
+)
 
 type ExecError = Error & {
   code?: number | string
@@ -92,9 +63,21 @@ export type GhEnvironmentSummary = {
   htmlUrl: string
   name: string
   protectionRulesCount: number
-  secretCount: number
+  /** Null until the environment's secrets have been listed. */
+  secretCount: number | null
   updatedAt: string
-  variableCount: number
+  /** Null until the environment's variables have been listed. */
+  variableCount: number | null
+}
+
+export type GhEnvironmentSecrets = {
+  environmentName: string
+  secrets: GhActionsSecret[]
+}
+
+export type GhEnvironmentVariables = {
+  environmentName: string
+  variables: GhActionsVariable[]
 }
 
 export type UpsertActionsSecretResult = {
@@ -105,23 +88,6 @@ export type UpsertActionsSecretResult = {
 export type UpsertActionsVariableResult = {
   created: boolean
   variable: GhActionsVariable
-}
-
-function defaultExecRunner(
-  file: string,
-  args: string[],
-  options?: {
-    signal?: AbortSignal
-  },
-) {
-  return execFileAsync(file, args, { signal: options?.signal })
-}
-
-function withExecSignal(
-  execRunner: ExecRunnerWithOptions,
-  signal?: AbortSignal,
-): ExecRunner {
-  return (file, args) => execRunner(file, args, { signal })
 }
 
 function buildGhApiArgs(...args: string[]) {
@@ -142,21 +108,6 @@ function getErrorText(error: unknown) {
 
 function isNotFoundError(error: unknown) {
   return /404|not found/i.test(getErrorText(error))
-}
-
-function assertGhReady(status: GhAuthStatus) {
-  if (!status.ghInstalled) {
-    throw new Error(
-      `GitHub CLI is not installed. Install it from ${GH_CLI_INSTALL_URL}.`,
-    )
-  }
-
-  if (!status.authenticated) {
-    throw new Error(
-      status.issues[0] ??
-        `GitHub CLI is not authenticated. Run ${CLI_LOGIN_COMMAND} first.`,
-    )
-  }
 }
 
 function parseRepository(repository: string) {
@@ -303,22 +254,16 @@ function buildGhSecretDeleteArgs(
 
 function mapEnvironment(
   environment: z.infer<typeof environmentSchema>,
-  {
-    secretCount = 0,
-    variableCount = 0,
-  }: {
-    secretCount?: number
-    variableCount?: number
-  } = {},
+  entryCount: number | null,
 ): GhEnvironmentSummary {
   return {
     createdAt: environment.created_at,
     htmlUrl: environment.html_url,
     name: environment.name,
     protectionRulesCount: environment.protection_rules?.length ?? 0,
-    secretCount,
+    secretCount: entryCount,
     updatedAt: environment.updated_at,
-    variableCount,
+    variableCount: entryCount,
   }
 }
 
@@ -480,7 +425,8 @@ async function getEnvironmentInternal(
       ),
     )
 
-    return mapEnvironment(environmentSchema.parse(JSON.parse(stdout)))
+    // Only used while creating an environment, which starts out empty.
+    return mapEnvironment(environmentSchema.parse(JSON.parse(stdout)), 0)
   } catch (error) {
     if (isNotFoundError(error)) {
       return null
@@ -492,36 +438,21 @@ async function getEnvironmentInternal(
 
 export async function listRepositorySecrets(
   repository: string,
-  options?: {
-    execRunner?: ExecRunnerWithOptions
-    signal?: AbortSignal
-    status?: GhAuthStatus
-  },
+  options?: GhReadOptions,
 ): Promise<GhActionsSecret[]> {
-  const signal = options?.signal ?? getCurrentRequestSignal()
-  const execRunner = withExecSignal(
-    options?.execRunner ?? defaultExecRunner,
-    signal,
-  )
-  try {
-    const status =
-      options?.status ?? (await getRecentGhAuthStatus(options?.execRunner))
+  return readGhList({
+    options,
+    read: async (execRunner) => {
+      parseRepository(repository)
 
-    assertGhReady(status)
-    parseRepository(repository)
-
-    const secrets = await listSecretsInternal(repository, execRunner)
-    return mergeLocksAndGarbageCollect(secrets, {
-      repository,
-      scope: 'repository-secrets',
-    })
-  } catch (error) {
-    return resolveAbortedReadRequestFallback({
-      error,
-      fallback: [],
-      signal,
-    })
-  }
+      return listSecretsInternal(repository, execRunner)
+    },
+    finish: (secrets) =>
+      mergeLocksAndGarbageCollect(secrets, {
+        repository,
+        scope: 'repository-secrets',
+      }),
+  })
 }
 
 export async function upsertRepositorySecret(
@@ -533,7 +464,7 @@ export async function upsertRepositorySecret(
     status?: GhAuthStatus
   },
 ): Promise<UpsertActionsSecretResult> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)
@@ -563,7 +494,7 @@ export async function deleteRepositorySecret(
     status?: GhAuthStatus
   },
 ): Promise<void> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)
@@ -573,61 +504,34 @@ export async function deleteRepositorySecret(
   await execRunner('gh', buildGhSecretDeleteArgs(repository, secretName))
 }
 
+/** Entry counts are null: counting takes two more requests per environment. */
 export async function listRepositoryEnvironments(
   repository: string,
-  options?: {
-    execRunner?: ExecRunnerWithOptions
-    signal?: AbortSignal
-    status?: GhAuthStatus
-  },
+  options?: GhReadOptions,
 ): Promise<GhEnvironmentSummary[]> {
-  const signal = options?.signal ?? getCurrentRequestSignal()
-  const execRunner = withExecSignal(
-    options?.execRunner ?? defaultExecRunner,
-    signal,
-  )
-  try {
-    const status =
-      options?.status ?? (await getRecentGhAuthStatus(options?.execRunner))
+  return readGhList({
+    options,
+    read: async (execRunner) => {
+      const { stdout } = await execRunner(
+        'gh',
+        buildGhApiArgs(
+          '--method',
+          'GET',
+          '--paginate',
+          '--slurp',
+          `${buildEnvironmentBasePath(repository)}?per_page=100`,
+        ),
+      )
 
-    assertGhReady(status)
-    parseRepository(repository)
-
-    const { stdout } = await execRunner(
-      'gh',
-      buildGhApiArgs(
-        '--method',
-        'GET',
-        `${buildEnvironmentBasePath(repository)}?per_page=100`,
-      ),
-    )
-
-    const environments = environmentsResponseSchema.parse(JSON.parse(stdout))
-
-    const environmentSummaries = await Promise.all(
-      environments.environments.map(async (environment) => {
-        const [variables, secrets] = await Promise.all([
-          listVariablesInternal(repository, execRunner, environment.name),
-          listSecretsInternal(repository, execRunner, environment.name),
-        ])
-
-        return mapEnvironment(environment, {
-          secretCount: secrets.length,
-          variableCount: variables.length,
-        })
-      }),
-    )
-
-    return environmentSummaries.sort((left, right) =>
-      left.name.localeCompare(right.name),
-    )
-  } catch (error) {
-    return resolveAbortedReadRequestFallback({
-      error,
-      fallback: [],
-      signal,
-    })
-  }
+      return environmentsPagesSchema
+        .parse(JSON.parse(stdout))
+        .flatMap((page) => page.environments)
+    },
+    finish: (environments) =>
+      environments
+        .map((environment) => mapEnvironment(environment, null))
+        .sort((left, right) => left.name.localeCompare(right.name)),
+  })
 }
 
 export async function createRepositoryEnvironment(
@@ -638,7 +542,7 @@ export async function createRepositoryEnvironment(
     status?: GhAuthStatus
   },
 ): Promise<GhEnvironmentSummary> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)
@@ -697,7 +601,7 @@ export async function deleteRepositoryEnvironment(
     status?: GhAuthStatus
   },
 ): Promise<void> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)
@@ -726,42 +630,50 @@ export async function deleteRepositoryEnvironment(
 export async function listEnvironmentVariables(
   repository: string,
   environmentName: string,
-  options?: {
-    execRunner?: ExecRunnerWithOptions
-    signal?: AbortSignal
-    status?: GhAuthStatus
-  },
+  options?: GhReadOptions,
 ): Promise<GhActionsVariable[]> {
-  const signal = options?.signal ?? getCurrentRequestSignal()
-  const execRunner = withExecSignal(
-    options?.execRunner ?? defaultExecRunner,
-    signal,
+  const environments = await listVariablesByEnvironment(
+    repository,
+    [environmentName],
+    options,
   )
-  try {
-    const status =
-      options?.status ?? (await getRecentGhAuthStatus(options?.execRunner))
 
-    assertGhReady(status)
-    parseRepository(repository)
+  return environments[0]?.variables ?? []
+}
 
-    const normalizedEnvName = normalizeEnvironmentName(environmentName)
-    const variables = await listVariablesInternal(
-      repository,
-      execRunner,
-      normalizedEnvName,
-    )
-    return mergeLocksAndGarbageCollect(variables, {
-      repository,
-      scope: 'environment-variables',
-      environmentName: normalizedEnvName,
-    })
-  } catch (error) {
-    return resolveAbortedReadRequestFallback({
-      error,
-      fallback: [],
-      signal,
-    })
-  }
+export async function listVariablesByEnvironment(
+  repository: string,
+  environmentNames: string[],
+  options?: GhReadOptions,
+): Promise<GhEnvironmentVariables[]> {
+  return readGhList({
+    options,
+    read: async (execRunner) => {
+      parseRepository(repository)
+
+      return Promise.all(
+        environmentNames
+          .map(normalizeEnvironmentName)
+          .map(async (environmentName) => ({
+            environmentName,
+            variables: await listVariablesInternal(
+              repository,
+              execRunner,
+              environmentName,
+            ),
+          })),
+      )
+    },
+    finish: (environments) =>
+      environments.map(({ environmentName, variables }) => ({
+        environmentName,
+        variables: mergeLocksAndGarbageCollect(variables, {
+          repository,
+          scope: 'environment-variables',
+          environmentName,
+        }),
+      })),
+  })
 }
 
 export async function upsertEnvironmentVariable(
@@ -774,7 +686,7 @@ export async function upsertEnvironmentVariable(
     status?: GhAuthStatus
   },
 ): Promise<UpsertActionsVariableResult> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)
@@ -824,7 +736,7 @@ export async function deleteEnvironmentVariable(
     status?: GhAuthStatus
   },
 ): Promise<void> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)
@@ -843,42 +755,50 @@ export async function deleteEnvironmentVariable(
 export async function listEnvironmentSecrets(
   repository: string,
   environmentName: string,
-  options?: {
-    execRunner?: ExecRunnerWithOptions
-    signal?: AbortSignal
-    status?: GhAuthStatus
-  },
+  options?: GhReadOptions,
 ): Promise<GhActionsSecret[]> {
-  const signal = options?.signal ?? getCurrentRequestSignal()
-  const execRunner = withExecSignal(
-    options?.execRunner ?? defaultExecRunner,
-    signal,
+  const environments = await listSecretsByEnvironment(
+    repository,
+    [environmentName],
+    options,
   )
-  try {
-    const status =
-      options?.status ?? (await getRecentGhAuthStatus(options?.execRunner))
 
-    assertGhReady(status)
-    parseRepository(repository)
+  return environments[0]?.secrets ?? []
+}
 
-    const normalizedEnvName = normalizeEnvironmentName(environmentName)
-    const secrets = await listSecretsInternal(
-      repository,
-      execRunner,
-      normalizedEnvName,
-    )
-    return mergeLocksAndGarbageCollect(secrets, {
-      repository,
-      scope: 'environment-secrets',
-      environmentName: normalizedEnvName,
-    })
-  } catch (error) {
-    return resolveAbortedReadRequestFallback({
-      error,
-      fallback: [],
-      signal,
-    })
-  }
+export async function listSecretsByEnvironment(
+  repository: string,
+  environmentNames: string[],
+  options?: GhReadOptions,
+): Promise<GhEnvironmentSecrets[]> {
+  return readGhList({
+    options,
+    read: async (execRunner) => {
+      parseRepository(repository)
+
+      return Promise.all(
+        environmentNames
+          .map(normalizeEnvironmentName)
+          .map(async (environmentName) => ({
+            environmentName,
+            secrets: await listSecretsInternal(
+              repository,
+              execRunner,
+              environmentName,
+            ),
+          })),
+      )
+    },
+    finish: (environments) =>
+      environments.map(({ environmentName, secrets }) => ({
+        environmentName,
+        secrets: mergeLocksAndGarbageCollect(secrets, {
+          repository,
+          scope: 'environment-secrets',
+          environmentName,
+        }),
+      })),
+  })
 }
 
 export async function upsertEnvironmentSecret(
@@ -891,7 +811,7 @@ export async function upsertEnvironmentSecret(
     status?: GhAuthStatus
   },
 ): Promise<UpsertActionsSecretResult> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)
@@ -939,7 +859,7 @@ export async function deleteEnvironmentSecret(
     status?: GhAuthStatus
   },
 ): Promise<void> {
-  const execRunner = options?.execRunner ?? defaultExecRunner
+  const execRunner = options?.execRunner ?? execGh
   const status = options?.status ?? (await getGhAuthStatus(execRunner))
 
   assertGhReady(status)

@@ -92,45 +92,49 @@ describe('listManageableRepositories', () => {
 })
 
 describe('listRepositoryVariables', () => {
-  it('parses repo variable responses', async () => {
+  it('reads every page, since GitHub returns at most 30 variables each', async () => {
+    const createPage = (names: string[]) => ({
+      total_count: 31,
+      variables: names.map((name) => ({
+        created_at: '2026-04-18T12:00:00Z',
+        name,
+        updated_at: '2026-04-18T12:00:00Z',
+        value: 'true',
+      })),
+    })
+    const firstPageNames = Array.from(
+      { length: 30 },
+      (_, index) => `VARIABLE_${String(index).padStart(2, '0')}`,
+    )
+    const execRunner = vi.fn().mockResolvedValue({
+      stderr: '',
+      stdout: JSON.stringify([
+        createPage(firstPageNames),
+        createPage(['API_URL']),
+      ]),
+    })
+
     const variables = await listRepositoryVariables('cheng/foo', {
-      execRunner: async () => ({
-        stderr: '',
-        stdout: JSON.stringify({
-          total_count: 2,
-          variables: [
-            {
-              created_at: '2026-04-18T12:00:00Z',
-              name: 'API_URL',
-              updated_at: '2026-04-18T12:00:00Z',
-              value: 'https://example.com',
-            },
-            {
-              created_at: '2026-04-19T12:00:00Z',
-              name: 'FEATURE_FLAG',
-              updated_at: '2026-04-19T12:00:00Z',
-              value: 'true',
-            },
-          ],
-        }),
-      }),
+      execRunner,
       status: createStatus(),
     })
 
     expect(variables.map((variable) => variable.name)).toEqual([
       'API_URL',
-      'FEATURE_FLAG',
+      ...firstPageNames,
     ])
+    expect(execRunner).toHaveBeenCalledWith(
+      'gh',
+      expect.arrayContaining(['--paginate', '--slurp']),
+      expect.anything(),
+    )
   })
 
   it('forwards an abort signal to the gh exec runner', async () => {
     const signal = new AbortController().signal
     const execRunner = vi.fn().mockResolvedValue({
       stderr: '',
-      stdout: JSON.stringify({
-        total_count: 0,
-        variables: [],
-      }),
+      stdout: JSON.stringify([{ total_count: 0, variables: [] }]),
     })
 
     await listRepositoryVariables('cheng/foo', {

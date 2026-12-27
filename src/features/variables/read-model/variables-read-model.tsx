@@ -19,7 +19,9 @@ import type {
 import type {
   GhActionsSecret,
   GhActionsVariable,
+  GhEnvironmentSecrets,
   GhEnvironmentSummary,
+  GhEnvironmentVariables,
 } from '#/server/gh-actions-settings.server'
 import type {
   GhRepositorySummary,
@@ -44,9 +46,11 @@ import {
 import {
   createGlobalSearchResults,
   formatMessage,
+  getEnvironmentEntryCount,
   getScopeConfig,
   getVariablesPageDataSnapshotKey,
   isEnvironmentScope,
+  resolvePreferredEnvironmentName,
   shouldPreserveSelectedEnvironmentOnScopeSwitch,
 } from '#/features/variables/models/variables-helpers'
 import {
@@ -55,6 +59,10 @@ import {
   resolveSelectedEnvironment,
   resolveSelectedRepository,
 } from '#/features/variables/models/variables-page-derivations'
+import {
+  loadEntriesByEnvironment,
+  withEntryCounts,
+} from './environment-entries'
 
 export type VariablesReadBootstrap = VariablesLoaderData
 
@@ -80,6 +88,14 @@ export type VariablesReadSource = {
     data: { repository: string }
     signal?: AbortSignal
   }) => Promise<GhRepositoryVariable[]>
+  getSecretsByEnvironment: (options: {
+    data: { environmentNames: string[]; repository: string }
+    signal?: AbortSignal
+  }) => Promise<GhEnvironmentSecrets[]>
+  getVariablesByEnvironment: (options: {
+    data: { environmentNames: string[]; repository: string }
+    signal?: AbortSignal
+  }) => Promise<GhEnvironmentVariables[]>
 }
 
 const managedRequestKinds = [
@@ -89,6 +105,7 @@ const managedRequestKinds = [
   'environments',
   'environment-variables',
   'environment-secrets',
+  'environment-counts',
 ] as const
 
 type ManagedRequestKind = (typeof managedRequestKinds)[number]
@@ -316,6 +333,7 @@ export function useVariablesReadModelImplementation({
     repository: string,
     nextEnvironments: VariablesStore['environments'],
     preferredEnvironmentName = selectedEnvironment,
+    scope = activeScope,
   ) {
     const latestSelectedEnvironment = selectedEnvironmentRef.current
 
@@ -329,15 +347,14 @@ export function useVariablesReadModelImplementation({
       return latestSelectedEnvironment
     }
 
-    if (
-      nextEnvironments.some(
-        (environment) => environment.name === preferredEnvironmentName,
-      )
-    ) {
-      return preferredEnvironmentName
-    }
-
-    return nextEnvironments[0]?.name ?? ''
+    return (
+      resolvePreferredEnvironmentName({
+        activeScope: scope,
+        environments: nextEnvironments,
+        requestedEnvironment: preferredEnvironmentName,
+      }) ||
+      (nextEnvironments[0]?.name ?? '')
+    )
   }
 
   function applyLoadedEnvironmentsToStore(
@@ -352,7 +369,23 @@ export function useVariablesReadModelImplementation({
       preferredEnvironmentName,
     )
 
-    setEnvironments(nextEnvironments)
+    setEnvironments((current) => {
+      const previous = current.find(
+        (environment) => environment.name === stableSelectedEnvironment,
+      )
+
+      // Keep the selected environment's label steady until its entries reload.
+      return nextEnvironments.map((environment) =>
+        previous && environment.name === previous.name
+          ? {
+              ...environment,
+              secretCount: environment.secretCount ?? previous.secretCount,
+              variableCount:
+                environment.variableCount ?? previous.variableCount,
+            }
+          : environment,
+      )
+    })
     setEnvironmentsRepository(repository)
     setEnvironmentSelectionError(null)
 
@@ -438,9 +471,26 @@ export function useVariablesReadModelImplementation({
     const runRequest = prefetchOnly
       ? prefetchRequestsRef.current.runManagedRequest
       : runManagedRequest
+    const runningPrefetch =
+      prefetchOnly || forceRefresh
+        ? null
+        : prefetchRequestsRef.current.getActiveManagedRequest<T>(kind, cacheKey)
 
     return runRequest({
-      execute,
+      // Pointing at a control already started this load, so wait for that one
+      // instead of asking GitHub twice. It resolves to nothing if it failed.
+      execute: runningPrefetch
+        ? async (signal) => {
+            const prefetched = await runningPrefetch
+
+            if (prefetched !== undefined) {
+              return prefetched
+            }
+
+            signal.throwIfAborted()
+            return execute(signal)
+          }
+        : execute,
       kind,
       onError: prefetchOnly ? undefined : onError,
       onFinish: prefetchOnly ? undefined : onFinish,
@@ -547,10 +597,12 @@ export function useVariablesReadModelImplementation({
     {
       forceRefresh = false,
       prefetchOnly = false,
+      scope = activeScope,
       syncSearch = true,
     }: {
       forceRefresh?: boolean
       prefetchOnly?: boolean
+      scope?: SettingsScope
       syncSearch?: boolean
     } = {},
   ) {
@@ -576,11 +628,23 @@ export function useVariablesReadModelImplementation({
           { syncSearch },
         )
       },
-      execute: (signal) =>
-        source.getRepositoryEnvironments({
+      execute: async (signal) => {
+        const loadedEnvironments = await source.getRepositoryEnvironments({
           data: { repository },
           signal,
-        }),
+        })
+
+        return loadedEnvironments.some(
+          (environment) => environment.name === preferredEnvironmentName,
+        )
+          ? loadedEnvironments
+          : countEntriesToChooseEnvironment(
+              repository,
+              loadedEnvironments,
+              scope,
+              signal,
+            )
+      },
       forceRefresh,
       kind: 'environments',
       onError: (error) => {
@@ -596,10 +660,70 @@ export function useVariablesReadModelImplementation({
         repository,
         nextEnvironments,
         preferredEnvironmentName,
+        scope,
       )
     }
 
     return resolvedEnvironmentName
+  }
+
+  // With no environment to show yet, the first one that has entries is chosen,
+  // which means listing them all. The chosen list is kept for the next step.
+  async function countEntriesToChooseEnvironment(
+    repository: string,
+    uncountedEnvironments: GhEnvironmentSummary[],
+    scope: SettingsScope,
+    signal: AbortSignal,
+  ) {
+    const entries = await loadEntriesByEnvironment(source, {
+      environmentNames: uncountedEnvironments.map(({ name }) => name),
+      repository,
+      scope,
+      signal,
+    })
+    const countedEnvironments = withEntryCounts(uncountedEnvironments, entries)
+    const chosenEnvironment = resolveStableEnvironmentName(
+      repository,
+      countedEnvironments,
+      '',
+      scope,
+    )
+    const chosenKey = `${repository}:${chosenEnvironment}`
+
+    entries.variables
+      .filter(({ environmentName }) => environmentName === chosenEnvironment)
+      .forEach(({ variables }) => {
+        prefetchedEnvironmentVariablesRef.current.set(chosenKey, variables)
+      })
+    entries.secrets
+      .filter(({ environmentName }) => environmentName === chosenEnvironment)
+      .forEach(({ secrets }) => {
+        prefetchedEnvironmentSecretsRef.current.set(chosenKey, secrets)
+      })
+
+    return countedEnvironments
+  }
+
+  // Counts only order and label the environment menu, so they load after the
+  // page is usable and a failure just leaves an environment unlabelled.
+  async function loadMissingEnvironmentCounts(
+    repository: string,
+    environmentNames: string[],
+  ) {
+    await runManagedRequest({
+      execute: (signal) =>
+        loadEntriesByEnvironment(source, {
+          environmentNames,
+          repository,
+          scope: activeScope,
+          signal,
+        }),
+      kind: 'environment-counts',
+      onSuccess: (entries) => {
+        setEnvironments((current) => withEntryCounts(current, entries))
+      },
+      requestKey: `${repository}:${activeScope}`,
+    })
   }
 
   async function loadEnvironmentVariablesForSelection(
@@ -627,6 +751,16 @@ export function useVariablesReadModelImplementation({
       commit: (nextVariables) => {
         setEnvironmentVariables(nextVariables)
         setEnvironmentVariablesKey(environmentKey)
+        setEnvironments((current) =>
+          withEntryCounts(current, {
+            variables: [
+              {
+                environmentName: nextEnvironmentName,
+                variables: nextVariables,
+              },
+            ],
+          }),
+        )
       },
       execute: (signal) =>
         source.getEnvironmentVariables({
@@ -675,6 +809,13 @@ export function useVariablesReadModelImplementation({
       commit: (nextSecrets) => {
         setEnvironmentSecrets(nextSecrets)
         setEnvironmentSecretsKey(environmentKey)
+        setEnvironments((current) =>
+          withEntryCounts(current, {
+            secrets: [
+              { environmentName: nextEnvironmentName, secrets: nextSecrets },
+            ],
+          }),
+        )
       },
       execute: (signal) =>
         source.getEnvironmentSecrets({
@@ -732,6 +873,7 @@ export function useVariablesReadModelImplementation({
       targetEnvironment,
       {
         prefetchOnly: true,
+        scope: target.scope,
         syncSearch: false,
       },
     )
@@ -998,54 +1140,40 @@ export function useVariablesReadModelImplementation({
           environmentsPromise,
         ])
 
-        const environmentEntries = await Promise.all(
-          nextEnvironments.map(async (environment) => {
-            const nextEnvironmentVariables = hasLoadedEntriesForScope({
-              activeScope: 'environment-variables',
-              environmentSecretsKey,
-              environmentVariablesKey,
-              repositorySecretsRepository,
-              repositoryVariablesRepository,
-              selectedEnvironment: environment.name,
-              selectedRepository: repository,
-            })
-              ? environmentVariables
-              : await source.getEnvironmentVariables({
-                  data: {
-                    environmentName: environment.name,
-                    repository,
-                  },
-                  signal,
-                })
-            const nextEnvironmentSecrets = hasLoadedEntriesForScope({
-              activeScope: 'environment-secrets',
-              environmentSecretsKey,
-              environmentVariablesKey,
-              repositorySecretsRepository,
-              repositoryVariablesRepository,
-              selectedEnvironment: environment.name,
-              selectedRepository: repository,
-            })
-              ? environmentSecrets
-              : await source.getEnvironmentSecrets({
-                  data: {
-                    environmentName: environment.name,
-                    repository,
-                  },
-                  signal,
-                })
-
-            return {
-              environment,
-              secrets: nextEnvironmentSecrets,
-              variables: nextEnvironmentVariables,
-            }
+        const environmentNames = nextEnvironments.map(({ name }) => name)
+        const [{ variables }, { secrets }] = await Promise.all([
+          loadEntriesByEnvironment(source, {
+            environmentNames,
+            repository,
+            scope: 'environment-variables',
+            signal,
           }),
-        )
+          loadEntriesByEnvironment(source, {
+            environmentNames,
+            repository,
+            scope: 'environment-secrets',
+            signal,
+          }),
+        ])
+        const countedEnvironments = withEntryCounts(nextEnvironments, {
+          secrets,
+          variables,
+        })
+        const environmentEntries = countedEnvironments.map((environment) => ({
+          environment,
+          secrets:
+            secrets.find(
+              ({ environmentName }) => environmentName === environment.name,
+            )?.secrets ?? [],
+          variables:
+            variables.find(
+              ({ environmentName }) => environmentName === environment.name,
+            )?.variables ?? [],
+        }))
 
         return {
           environmentEntries,
-          environments: nextEnvironments,
+          environments: countedEnvironments,
           repository,
           repositorySecrets: nextRepositorySecrets,
           repositoryVariables: nextRepositoryVariables,
@@ -1205,9 +1333,10 @@ export function useVariablesReadModelImplementation({
     }
 
     if (environmentsRepository !== selectedRepository) {
+      // The selection stays empty until the list loads, so ask for the URL's.
       void loadEnvironmentsForRepository(
         selectedRepository,
-        selectedEnvironment,
+        searchEnvironment ?? selectedEnvironment,
       )
       return
     }
@@ -1255,6 +1384,46 @@ export function useVariablesReadModelImplementation({
     repositorySecretsRepository,
     repositoryVariablesRepository,
     searchEnvironment,
+    selectedEnvironment,
+    selectedRepository,
+    statusAuthenticated,
+  ])
+
+  useEffect(() => {
+    if (
+      !statusAuthenticated ||
+      !isEnvironmentScope(activeScope) ||
+      environmentsRepository !== selectedRepository
+    ) {
+      return
+    }
+
+    const loadedKey =
+      activeScope === 'environment-variables'
+        ? environmentVariablesKey
+        : environmentSecretsKey
+    // Loading the selected environment's own entries also counts them.
+    const loadingEnvironment =
+      loadedKey === `${selectedRepository}:${selectedEnvironment}`
+        ? ''
+        : selectedEnvironment
+    const uncountedNames = environments
+      .filter(
+        (environment) =>
+          environment.name !== loadingEnvironment &&
+          getEnvironmentEntryCount(environment, activeScope) === null,
+      )
+      .map(({ name }) => name)
+
+    if (uncountedNames.length > 0) {
+      void loadMissingEnvironmentCounts(selectedRepository, uncountedNames)
+    }
+  }, [
+    activeScope,
+    environmentSecretsKey,
+    environmentVariablesKey,
+    environments,
+    environmentsRepository,
     selectedEnvironment,
     selectedRepository,
     statusAuthenticated,

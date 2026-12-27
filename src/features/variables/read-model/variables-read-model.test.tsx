@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CLI_LOGIN_COMMAND } from '#/lib/product'
 import type { VariablesSearch } from '#/lib/variables-route-search'
 import { enMessages } from '#/messages/en'
+import type { GhEnvironmentSummary } from '#/server/gh-actions-settings.server'
 import type {
   VariablesReadBootstrap,
   VariablesReadModel,
@@ -40,15 +41,18 @@ function createRepository(name: string) {
   }
 }
 
-function createEnvironment(name: string) {
+function createEnvironment(
+  name: string,
+  entryCount: number | null = 1,
+): GhEnvironmentSummary {
   return {
     createdAt: '2026-08-28T00:00:00Z',
     htmlUrl: `https://github.com/cheng/secly/environments/${name}`,
     name,
     protectionRulesCount: 0,
-    secretCount: 1,
+    secretCount: entryCount,
     updatedAt: '2026-08-28T00:00:00Z',
-    variableCount: 1,
+    variableCount: entryCount,
   }
 }
 
@@ -113,9 +117,43 @@ function createSource(
     getRepositoryEnvironments: vi.fn().mockResolvedValue([]),
     getRepositorySecrets: vi.fn().mockResolvedValue([]),
     getRepositoryVariables: vi.fn().mockResolvedValue([]),
+    getSecretsByEnvironment: vi.fn<
+      VariablesReadSource['getSecretsByEnvironment']
+    >(async ({ data }) =>
+      data.environmentNames.map((environmentName) => ({
+        environmentName,
+        secrets: [],
+      })),
+    ),
+    getVariablesByEnvironment: vi.fn<
+      VariablesReadSource['getVariablesByEnvironment']
+    >(async ({ data }) =>
+      data.environmentNames.map((environmentName) => ({
+        environmentName,
+        variables: [],
+      })),
+    ),
     ...overrides,
   }
 }
+
+function createVariable(name: string) {
+  return {
+    createdAt: '2026-08-28T00:00:00Z',
+    name,
+    updatedAt: '2026-08-28T00:00:00Z',
+    value: name.toLowerCase(),
+  }
+}
+
+// Every environment is empty except production.
+const listProductionVariables: VariablesReadSource['getVariablesByEnvironment'] =
+  async ({ data }) =>
+    data.environmentNames.map((environmentName) => ({
+      environmentName,
+      variables:
+        environmentName === 'production' ? [createVariable('ONLY')] : [],
+    }))
 
 function ReadModelProbe({
   onChange,
@@ -415,5 +453,166 @@ describe('VariablesReadModel public interface', () => {
     await act(() => searchPromise)
     expect(harness.getModel().state.globalSearch.results).toEqual([])
     expect(harness.getModel().state.globalSearch.isLoading).toBe(false)
+  })
+
+  it('lets a click share the load that pointing at the control started', async () => {
+    const environments = createDeferred<GhEnvironmentSummary[]>()
+    const source = createSource({
+      getRepositoryEnvironments: vi.fn(() => environments.promise),
+      getVariablesByEnvironment: vi.fn(listProductionVariables),
+    })
+    const harness = createHarness({ source })
+    const target = {
+      environment: '',
+      repository: 'cheng/current',
+      scope: 'environment-variables' as const,
+    }
+
+    act(() => {
+      void harness.getModel().show(target, { mode: 'prefetch' })
+    })
+    await act(() => harness.getModel().show(target))
+    expect(harness.getModel().state.activity.isRefreshingEnvironments).toBe(
+      true,
+    )
+
+    await act(async () => {
+      environments.resolve([
+        createEnvironment('preview', null),
+        createEnvironment('production', null),
+      ])
+      await environments.promise
+    })
+
+    // The first environment with entries is chosen, and its entries are reused.
+    await waitFor(() =>
+      expect(harness.getModel().state.entries[0]?.name).toBe('ONLY'),
+    )
+    expect(harness.getSearch().environment).toBe('production')
+    expect(source.getRepositoryEnvironments).toHaveBeenCalledTimes(1)
+    expect(source.getVariablesByEnvironment).toHaveBeenCalledTimes(1)
+    expect(source.getEnvironmentVariables).not.toHaveBeenCalled()
+  })
+
+  it('loads normally when the shared load fails', async () => {
+    const failedLoad = createDeferred<GhEnvironmentSummary[]>()
+    const source = createSource({
+      getRepositoryEnvironments: vi
+        .fn()
+        .mockReturnValueOnce(failedLoad.promise)
+        .mockResolvedValue([createEnvironment('production', null)]),
+    })
+    const harness = createHarness({ source })
+    const target = {
+      environment: '',
+      repository: 'cheng/current',
+      scope: 'environment-variables' as const,
+    }
+
+    act(() => {
+      void harness.getModel().show(target, { mode: 'prefetch' })
+    })
+    await act(() => harness.getModel().show(target))
+    await act(async () => {
+      failedLoad.reject(new Error('offline'))
+      await failedLoad.promise.catch(() => {})
+    })
+
+    await waitFor(() =>
+      expect(harness.getModel().state.target.environment).toBe('production'),
+    )
+    expect(source.getRepositoryEnvironments).toHaveBeenCalledTimes(2)
+  })
+
+  it('counts the other environments after the requested one is shown', async () => {
+    const counts =
+      createDeferred<
+        Awaited<ReturnType<VariablesReadSource['getVariablesByEnvironment']>>
+      >()
+    const source = createSource({
+      getEnvironmentVariables: vi
+        .fn()
+        .mockResolvedValue([createVariable('SHOWN')]),
+      getRepositoryEnvironments: vi
+        .fn()
+        .mockResolvedValue(
+          ['preview', 'production', 'staging'].map((name) =>
+            createEnvironment(name, null),
+          ),
+        ),
+      getVariablesByEnvironment: vi.fn(() => counts.promise),
+    })
+    const harness = createHarness({
+      initialSearch: {
+        environment: 'preview',
+        scope: 'environment-variables',
+      },
+      source,
+    })
+    const getCounts = () =>
+      harness
+        .getModel()
+        .state.environments.map(({ variableCount }) => variableCount)
+
+    await waitFor(() =>
+      expect(harness.getModel().state.entries[0]?.name).toBe('SHOWN'),
+    )
+    expect(getCounts()).toEqual([1, null, null])
+    expect(source.getVariablesByEnvironment).toHaveBeenCalledTimes(1)
+    expect(source.getVariablesByEnvironment).toHaveBeenCalledWith({
+      data: {
+        environmentNames: ['production', 'staging'],
+        repository: 'cheng/current',
+      },
+      signal: expect.any(AbortSignal),
+    })
+
+    await act(async () => {
+      counts.resolve([
+        { environmentName: 'production', variables: [] },
+        {
+          environmentName: 'staging',
+          variables: [createVariable('A'), createVariable('B')],
+        },
+      ])
+      await counts.promise
+    })
+    expect(getCounts()).toEqual([1, 0, 2])
+    expect(source.getVariablesByEnvironment).toHaveBeenCalledTimes(1)
+  })
+
+  it('searches every environment with one request per kind of entry', async () => {
+    const source = createSource({
+      getRepositoryEnvironments: vi
+        .fn()
+        .mockResolvedValue(
+          ['preview', 'production'].map((name) =>
+            createEnvironment(name, null),
+          ),
+        ),
+      getVariablesByEnvironment: vi.fn(listProductionVariables),
+    })
+    const harness = createHarness({ source })
+
+    await act(() => harness.getModel().search('cheng/current'))
+
+    expect(
+      harness
+        .getModel()
+        .state.globalSearch.results.map(({ environmentName, name }) => [
+          environmentName,
+          name,
+        ]),
+    ).toEqual(
+      expect.arrayContaining([
+        [undefined, 'CURRENT'],
+        ['production', 'ONLY'],
+      ]),
+    )
+    expect(source.getRepositoryEnvironments).toHaveBeenCalledTimes(1)
+    expect(source.getVariablesByEnvironment).toHaveBeenCalledTimes(1)
+    expect(source.getSecretsByEnvironment).toHaveBeenCalledTimes(1)
+    expect(source.getEnvironmentVariables).not.toHaveBeenCalled()
+    expect(source.getEnvironmentSecrets).not.toHaveBeenCalled()
   })
 })

@@ -191,10 +191,20 @@ describe('variables-page-derivations', () => {
             updatedAt: '2026-04-20T00:00:00Z',
             variableCount: 0,
           },
+          {
+            createdAt: '2026-04-20T00:00:00Z',
+            htmlUrl: 'https://github.com/cheng/foo/environments/uncounted',
+            name: 'uncounted',
+            protectionRulesCount: 0,
+            secretCount: null,
+            updatedAt: '2026-04-20T00:00:00Z',
+            variableCount: null,
+          },
         ],
       }),
     ).toEqual([
       { label: 'production', value: 'production' },
+      { label: 'uncounted', value: 'uncounted' },
       { label: 'preview (empty)', value: 'preview' },
       { label: 'staging (empty)', value: 'staging' },
     ])

@@ -7,6 +7,7 @@ import {
   listEnvironmentVariables,
   listRepositoryEnvironments,
   listRepositorySecrets,
+  listVariablesByEnvironment,
   upsertEnvironmentSecret,
   upsertEnvironmentVariable,
   upsertRepositorySecret,
@@ -285,46 +286,24 @@ describe('upsertEnvironmentSecret', () => {
 })
 
 describe('listRepositoryEnvironments', () => {
-  it('maps repository environments from the deployments API', async () => {
-    const execRunner = vi
-      .fn()
-      .mockResolvedValueOnce({
-        stderr: '',
-        stdout: JSON.stringify({
-          environments: [
-            {
-              created_at: '2026-04-18T12:00:00Z',
-              html_url:
-                'https://github.com/cheng/foo/deployments/activity_log?environments_filter=preview',
-              name: 'preview',
-              protection_rules: [{ type: 'wait_timer' }],
-              updated_at: '2026-04-19T12:00:00Z',
-            },
-          ],
-          total_count: 1,
-        }),
-      })
-      .mockResolvedValueOnce({
-        stderr: '',
-        stdout: JSON.stringify([
-          {
-            createdAt: '2026-04-18T12:30:00Z',
-            name: 'API_BASE_URL',
-            updatedAt: '2026-04-19T12:30:00Z',
-            value: 'https://example.com',
-          },
-        ]),
-      })
-      .mockResolvedValueOnce({
-        stderr: '',
-        stdout: JSON.stringify([
-          {
-            name: 'API_TOKEN',
-            updatedAt: '2026-04-19T12:45:00Z',
-            visibility: 'private',
-          },
-        ]),
-      })
+  it('maps every page of environments without listing their entries', async () => {
+    const createPage = (name: string) => ({
+      environments: [
+        {
+          created_at: '2026-04-18T12:00:00Z',
+          html_url:
+            'https://github.com/cheng/foo/deployments/activity_log?environments_filter=preview',
+          name,
+          protection_rules: [{ type: 'wait_timer' }],
+          updated_at: '2026-04-19T12:00:00Z',
+        },
+      ],
+      total_count: 2,
+    })
+    const execRunner = vi.fn().mockResolvedValue({
+      stderr: '',
+      stdout: JSON.stringify([createPage('production'), createPage('preview')]),
+    })
 
     const environments = await listRepositoryEnvironments('cheng/foo', {
       execRunner,
@@ -335,10 +314,45 @@ describe('listRepositoryEnvironments', () => {
       expect.objectContaining({
         name: 'preview',
         protectionRulesCount: 1,
-        secretCount: 1,
-        variableCount: 1,
+        secretCount: null,
+        variableCount: null,
       }),
+      expect.objectContaining({ name: 'production' }),
     ])
+    expect(execRunner).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('listVariablesByEnvironment', () => {
+  it('lists each environment once and keeps the results apart', async () => {
+    const execRunner = vi.fn(async (_file: string, args: string[]) => ({
+      stderr: '',
+      stdout: JSON.stringify([
+        {
+          createdAt: '2026-04-18T12:30:00Z',
+          name: `FROM_${args.at(-1)}`,
+          updatedAt: '2026-04-19T12:30:00Z',
+          value: 'true',
+        },
+      ]),
+    }))
+
+    const environments = await listVariablesByEnvironment(
+      'cheng/foo',
+      ['preview', 'production'],
+      { execRunner, status: createStatus() },
+    )
+
+    expect(
+      environments.map(({ environmentName, variables }) => [
+        environmentName,
+        variables.map(({ name }) => name),
+      ]),
+    ).toEqual([
+      ['preview', ['FROM_preview']],
+      ['production', ['FROM_production']],
+    ])
+    expect(execRunner).toHaveBeenCalledTimes(2)
   })
 })
 
